@@ -1,6 +1,6 @@
 # ✅ Imagen oficial Python + Playwright (Python preinstalado + Chromium/Firefox/WebKit preinstalados)
 # La versión DEBE coincidir con requirements.txt (playwright==1.46.1)
-FROM mcr.microsoft.com/playwright/python:v1.46.1-focal
+FROM mcr.microsoft.com/playwright/python:v1.46.1-jammy
 
 WORKDIR /app
 
