@@ -1,6 +1,4 @@
-"""
-account_store.py — Persistencia de cuentas Roku (solo checker en producción).
-"""
+# account_store.py
 import os
 import json
 import threading
@@ -10,18 +8,22 @@ from typing import Optional, List, Dict
 STORE_FILE = os.environ.get('ACCOUNT_STORE_FILE', 'accounts.json')
 _lock = threading.Lock()
 
+VERSION = 2
+
 
 def _load() -> Dict:
     if not os.path.exists(STORE_FILE):
-        return {"accounts": [], "version": 1}
+        return {"accounts": [], "version": VERSION}
     try:
         with open(STORE_FILE, 'r', encoding='utf-8') as f:
             data = json.load(f)
             if "accounts" not in data:
                 data["accounts"] = []
+            if "version" not in data:
+                data["version"] = VERSION
             return data
     except Exception:
-        return {"accounts": [], "version": 1}
+        return {"accounts": [], "version": VERSION}
 
 
 def _save(data: Dict):
@@ -31,28 +33,43 @@ def _save(data: Dict):
     os.replace(tmp, STORE_FILE)
 
 
-def add_account(email: str, sid_token: str, password: str, extra: Optional[Dict] = None) -> Dict:
+def add_account(
+    email: str,
+    email_id: str,
+    password: str,
+    extra: Optional[Dict] = None,
+    mailtm_password: Optional[str] = None,
+    email_provider: str = "mailtm",
+) -> Dict:
     with _lock:
         data = _load()
+        now = datetime.now().isoformat()
+
         for acc in data["accounts"]:
             if acc["email"] == email:
                 acc.update({
-                    "sid_token": sid_token,
+                    "email_id": email_id,
                     "password": password,
                     "status": "ready",
-                    "updated_at": datetime.now().isoformat(),
+                    "updated_at": now,
+                    "email_provider": email_provider,
                 })
+                if mailtm_password:
+                    acc["mailtm_password"] = mailtm_password
                 if extra:
                     acc.update(extra)
                 _save(data)
                 return acc
+
         acc = {
             "email": email,
-            "sid_token": sid_token,
+            "email_id": email_id,
             "password": password,
+            "mailtm_password": mailtm_password or "",
+            "email_provider": email_provider,
             "status": "ready",
-            "created_at": datetime.now().isoformat(),
-            "updated_at": datetime.now().isoformat(),
+            "created_at": now,
+            "updated_at": now,
             "last_used_at": None,
             "notes": "",
         }
@@ -64,7 +81,6 @@ def add_account(email: str, sid_token: str, password: str, extra: Optional[Dict]
 
 
 def get_next_ready(exclude_emails: Optional[List[str]] = None) -> Optional[Dict]:
-    """Reserva atómicamente la siguiente cuenta 'ready' → 'in_use'."""
     exclude_emails = exclude_emails or []
     with _lock:
         data = _load()
@@ -137,7 +153,7 @@ def export_ready() -> Dict:
         data = _load()
     return {
         "accounts": [a for a in data["accounts"] if a.get("status") == "ready"],
-        "version": data.get("version", 1),
+        "version": data.get("version", VERSION),
         "exported_at": datetime.now().isoformat(),
     }
 
@@ -151,6 +167,8 @@ def import_accounts(accounts: List[Dict]) -> Dict:
             email = incoming.get("email")
             if not email:
                 continue
+            incoming.setdefault("email_provider", "unknown")
+            incoming.setdefault("mailtm_password", "")
             if email in existing:
                 existing[email].update(incoming)
                 updated += 1

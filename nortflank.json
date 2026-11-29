@@ -12,7 +12,10 @@
     "CAPTCHA_WAIT": "180",
     "MAX_RETRIES_PER_CARD": "3",
     "MAX_SIGNUP_RETRIES": "5",
-    "ROKU_SIGNUP_URL": "https://my.roku.com/signup?next=https%3A%2F%2Fwww.roku.com%2F"
+    "OTP_WAIT": "120",
+    "MAX_ACCOUNT_RETRIES": "3",
+    "ROKU_SIGNUP_URL": "https://my.roku.com/signup?next=https%3A%2F%2Fwww.roku.com%2F",
+    "ACCOUNT_STORE_FILE": "accounts.json"
   },
   "resources": {
     "cpu": "2000m",
@@ -27,5 +30,8 @@
     "path": "/api/health",
     "interval": 30,
     "timeout": 5
-  }
+  },
+  "secrets": [
+    "SYNC_TOKEN"
+  ]
 }
