@@ -1,4 +1,4 @@
-# server.py — v6.3 (contexto limpio, sin persistencia de fingerprint)
+# server.py — v6.4
 import os
 import re
 import time
@@ -77,6 +77,10 @@ class RokuPaymentChecker:
 
     def __init__(self, headless=True):
         self.headless = headless
+        # 🔥 Estado del último resultado (para devolver screenshot exacto)
+        self._last_result_screenshot = None
+        self._last_result_reason = None
+        self._last_result_card = None
 
     def _stealth_js(self):
         return """
@@ -163,51 +167,37 @@ class RokuPaymentChecker:
         ])
 
     def _launch_browser(self, playwright):
-        """
-        Lanza Chromium SIN persistencia. Cada llamada crea un navegador
-        nuevo con perfil en memoria (no escribe en disco).
-        """
         logger.info(f"🌐 Lanzando Chromium (headless={self.headless})...")
         browser = playwright.chromium.launch(
             headless=self.headless,
             slow_mo=150,
             args=[
-                '--no-sandbox',
-                '--disable-setuid-sandbox',
+                '--no-sandbox', '--disable-setuid-sandbox',
                 '--disable-blink-features=AutomationControlled',
                 '--disable-features=IsolateOrigins,site-per-process',
                 '--disable-dev-shm-usage',
-                '--no-first-run',
-                '--no-default-browser-check',
-                '--disable-infobars',
+                '--no-first-run', '--no-default-browser-check', '--disable-infobars',
                 '--window-size=1366,768',
-                '--disable-gpu',
-                '--disable-software-rasterizer',
-                # 🔥 Deshabilitar caché de disco explícitamente
+                '--disable-gpu', '--disable-software-rasterizer',
                 '--disable-application-cache',
                 '--disable-offline-load-stale-cache',
                 '--disable-background-networking',
-                '--disk-cache-size=1',
-                '--media-cache-size=1',
-                # 🔥 Deshabilitar persistencia de sesión
+                '--disk-cache-size=1', '--media-cache-size=1',
                 '--disable-session-crashed-bubble',
                 '--disable-component-update',
                 '--disable-default-apps',
-                '--disable-sync',
-                '--no-pings',
+                '--disable-sync', '--no-pings',
             ]
         )
         logger.info("🌐 Chromium lanzado ✅")
         return browser
 
     def _cleanup(self, page, context, browser, playwright):
-        """Cierra TODO para liberar estado y memoria."""
         for obj, name in ((page, "page"), (context, "context"),
                           (browser, "browser"), (playwright, "playwright")):
             try:
                 if obj:
                     obj.close() if name != "playwright" else obj.stop()
-                    logger.debug(f"   🧹 {name} cerrado")
             except Exception:
                 pass
 
@@ -501,7 +491,7 @@ class RokuPaymentChecker:
         return self._open_card_panel_normal(page)
 
     # ==================================================================
-    # FLUJO HUMANO NAVEGACIÓN
+    # NAVEGACIÓN HUMANA
     # ==================================================================
     def _navigate_to_payment_page(self, page):
         logger.info("🧭 Navegando a payment/account como humano...")
@@ -638,7 +628,7 @@ class RokuPaymentChecker:
         return False
 
     # ==================================================================
-    # DETECCIÓN RESULTADO
+    # DETECCIÓN RESULTADO — con captura al momento
     # ==================================================================
     def _visible_text(self, page, pattern):
         try:
@@ -652,6 +642,28 @@ class RokuPaymentChecker:
         except Exception:
             pass
         return False
+
+    def _capture_result_state(self, page, card_last4, reason):
+        """
+        🔥 Captura screenshot + HTML EN EL MOMENTO EXACTO de detección.
+        Así el frontend ve el mensaje real, no la página vacía.
+        """
+        try:
+            ss = page.screenshot(full_page=True)
+            self._last_result_screenshot = base64.b64encode(ss).decode()
+            self._last_result_reason = reason
+            self._last_result_card = card_last4
+            logger.info(f"   📸 Screenshot capturado en detección ({reason}) ****{card_last4}")
+        except Exception as e:
+            logger.warning(f"   ⚠️ Screenshot falló: {e}")
+
+        try:
+            path = f'/tmp/result_{card_last4}_{reason}.html'
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(page.content())
+            logger.info(f"   💾 HTML: {path}")
+        except Exception:
+            pass
 
     def _has_success_signal(self, page, card_last4):
         for pat in [
@@ -716,32 +728,38 @@ class RokuPaymentChecker:
         return False
 
     def _detect_payment_result(self, page, card_last4, timeout=20):
+        """
+        🔥 Retorna (status, reason) y captura screenshot AL MOMENTO.
+        status: LIVE | DEAD | ERROR_TEMP | UNKNOWN
+        """
         logger.info(f"   ⏳ Esperando resultado para ****{card_last4}...")
         self._human_delay(3.0, 4.5)
 
         start = time.time()
         while time.time() - start < timeout:
+            # 1) SUCCESS
             if self._has_success_signal(page, card_last4):
                 logger.info("   ✅ Éxito visible → LIVE")
-                return 'LIVE'
+                self._capture_result_state(page, card_last4, 'live')
+                return 'LIVE', 'success_visible'
 
+            # 2) Decline largo → DEAD
             if self._has_decline_signal(page):
                 logger.warning("   ❌ Decline real (mensaje largo) → DEAD")
-                try:
-                    with open('/tmp/last_check.html', 'w', encoding='utf-8') as f:
-                        f.write(page.content())
-                except Exception:
-                    pass
-                return 'DEAD'
+                self._capture_result_state(page, card_last4, 'dead')
+                return 'DEAD', 'decline_long_message'
 
+            # 3) Error corto → ERROR_TEMP
             if self._has_temp_error_signal(page):
                 logger.warning("   ⚠️ Error temporal (mensaje corto) → ERROR_TEMP")
-                return 'ERROR_TEMP'
+                self._capture_result_state(page, card_last4, 'error_temp')
+                return 'ERROR_TEMP', 'temp_short_error'
 
             time.sleep(0.8)
 
         logger.warning(f"   ⚠️ Sin señal en {timeout}s → UNKNOWN")
-        return 'UNKNOWN'
+        self._capture_result_state(page, card_last4, 'unknown')
+        return 'UNKNOWN', 'no_signal_timeout'
 
     def _click_save_button(self, page):
         self._jiggle(page)
@@ -791,7 +809,7 @@ class RokuPaymentChecker:
                 break
 
     # ==================================================================
-    # OTP + LOGIN
+    # LOGIN + OTP
     # ==================================================================
     def _detect_otp_prompt(self, page):
         for kw in [
@@ -1128,7 +1146,7 @@ class RokuPaymentChecker:
         )
 
     # ==================================================================
-    # PAYMENT FLOW
+    # PAYMENT FLOW — ERROR_TEMP salta a siguiente CC
     # ==================================================================
     def _process_payment(self, page, cards):
         PP = self.PAYMENT_PAUSE
@@ -1163,21 +1181,29 @@ class RokuPaymentChecker:
             logger.info(f"   💳 Tarjeta {idx + 1}/{len(cards)}: ****{card_last4}")
 
             final_result = 'UNKNOWN'
+            final_reason = 'not_processed'
+
+            # Reintentos SOLO para fallos técnicos (fill, click, etc.)
             for attempt in range(1, MAX_RETRIES_PER_CARD + 1):
                 try:
-                    if attempt > 1 or idx > 0:
+                    # ===== Preparar panel =====
+                    if idx > 0 or attempt > 1:
                         if self._modal_is_open(page):
-                            pass
+                            self._close_modal_x(page)
+                            self._human_delay(1.0, 2.0)
+                        if has_live:
+                            self._click_replace_payment_method(page)
                         else:
-                            if has_live:
-                                self._click_replace_payment_method(page)
-                            else:
-                                self._open_card_panel_normal(page)
-                            self._human_delay(PP, PP * 1.2)
+                            self._open_card_panel_normal(page)
+                        self._human_delay(PP, PP * 1.2)
 
+                    # ===== Rellenar =====
                     if not self._fill_card_number_smart(page, card_number):
                         logger.warning("   ⚠️ No se pudo rellenar número")
-                        continue
+                        if attempt < MAX_RETRIES_PER_CARD:
+                            continue
+                        final_reason = 'fill_card_number_failed'
+                        break
 
                     if idx == 0 or exp_date != last_exp:
                         if self._fill_mui_input(
@@ -1194,32 +1220,38 @@ class RokuPaymentChecker:
 
                     if not self._click_save_button(page):
                         logger.warning("   ⚠️ No se pudo clic Guardar")
-                        continue
+                        if attempt < MAX_RETRIES_PER_CARD:
+                            continue
+                        final_reason = 'save_button_failed'
+                        break
 
-                    result = self._detect_payment_result(page, card_last4, timeout=20)
-                    logger.info(f"   📊 Resultado intento {attempt}: {result}")
+                    # ===== Detectar =====
+                    status, reason = self._detect_payment_result(
+                        page, card_last4, timeout=20
+                    )
+                    final_result = status
+                    final_reason = reason
+                    logger.info(f"   📊 Resultado: {status} ({reason})")
 
-                    if result == 'LIVE':
+                    if status == 'LIVE':
                         has_live = True
-                        final_result = 'LIVE'
+                        self._close_modal_x(page)  # cerrar modal verde
                         break
-                    elif result == 'DEAD':
-                        logger.warning("   🚫 DEAD real — NO reintentar")
-                        final_result = 'DEAD'
-                        break
-                    elif result == 'ERROR_TEMP':
-                        logger.info(
-                            f"   ↻ Reintentando misma tarjeta ({attempt}/{MAX_RETRIES_PER_CARD})"
-                        )
+
+                    elif status == 'DEAD':
+                        # Decline real, no reintentar, siguiente CC
                         self._close_modal_x(page)
-                        self._human_delay(2.0, 3.0)
-                        if attempt == MAX_RETRIES_PER_CARD:
-                            logger.warning("   ⚠️ Último intento ERROR_TEMP → UNKNOWN")
-                            final_result = 'UNKNOWN'
-                        continue
-                    else:
-                        logger.warning("   ⚠️ UNKNOWN → no reintentar")
-                        final_result = 'UNKNOWN'
+                        break
+
+                    elif status == 'ERROR_TEMP':
+                        # 🔥 Salta a siguiente CC sin reintentar esta
+                        logger.info("   ⏭️ ERROR_TEMP → cerrando modal, siguiente tarjeta")
+                        self._close_modal_x(page)
+                        self._human_delay(1.5, 2.5)
+                        break
+
+                    else:  # UNKNOWN
+                        self._close_modal_x(page)
                         break
 
                 except Exception as e:
@@ -1228,22 +1260,27 @@ class RokuPaymentChecker:
                         self._close_modal_x(page)
                     except Exception:
                         pass
-                    if attempt == MAX_RETRIES_PER_CARD:
-                        final_result = 'UNKNOWN'
+                    if attempt >= MAX_RETRIES_PER_CARD:
+                        final_reason = f'exception: {str(e)[:80]}'
+                        break
                     continue
 
-            results.append({'card': f"****{card_last4}", 'status': final_result})
-            logger.info(f"   📌 ****{card_last4} → {final_result}")
+            results.append({
+                'card': f"****{card_last4}",
+                'status': final_result,
+                'reason': final_reason,
+            })
+            logger.info(f"   📌 ****{card_last4} → {final_result} ({final_reason})")
             self._human_delay(PP, PP * 1.2)
 
         logger.info("=" * 60)
         for r in results:
-            logger.info(f"   {r['card']} → {r['status']}")
+            logger.info(f"   {r['card']} → {r['status']} ({r['reason']})")
         logger.info("=" * 60)
         return results
 
     # ==================================================================
-    # ENTRY POINT — con contexto limpio
+    # ENTRY POINT
     # ==================================================================
     def check_cards_with_stored(self, cards):
         tried_emails = []
@@ -1264,14 +1301,16 @@ class RokuPaymentChecker:
                 f"═══ [checker] Intento {attempt}/{MAX_ACCOUNT_RETRIES} cuenta={email} ═══"
             )
 
+            # 🔥 Reset del estado de detección
+            self._last_result_screenshot = None
+            self._last_result_reason = None
+            self._last_result_card = None
+
             playwright = browser = context = page = None
             try:
                 playwright = sync_playwright().start()
-
-                # 🔥 Browser NO persistente (perfil en memoria)
                 browser = self._launch_browser(playwright)
 
-                # 🔥 Contexto AISLADO — nuevas cookies, sin caché
                 ua = self._random_user_agent()
                 vp = self._random_viewport()
                 logger.info(f"   🎭 UA: ...{ua[-60:]}")
@@ -1289,13 +1328,12 @@ class RokuPaymentChecker:
                     ignore_https_errors=True,
                 )
 
-                # 🔥 Limpieza explícita de cualquier estado heredado
                 try:
                     context.clear_cookies()
                     context.clear_permissions()
-                    logger.info("   🧹 Contexto limpio (sin cookies ni permisos previos)")
+                    logger.info("   🧹 Contexto limpio (sin cookies ni permisos)")
                 except Exception as e:
-                    logger.warning(f"   ⚠️ No se pudo limpiar contexto: {e}")
+                    logger.warning(f"   ⚠️ Limpieza falló: {e}")
 
                 context.add_init_script(self._stealth_js())
                 page = context.new_page()
@@ -1329,13 +1367,6 @@ class RokuPaymentChecker:
                 logger.info("⚡ Vamos directo a payment")
                 card_results = self._process_payment(page, cards)
 
-                screenshot_b64 = None
-                try:
-                    ss = page.screenshot(full_page=True)
-                    screenshot_b64 = base64.b64encode(ss).decode()
-                except Exception:
-                    pass
-
                 self._cleanup(page, context, browser, playwright)
 
                 any_determined = any(
@@ -1354,7 +1385,12 @@ class RokuPaymentChecker:
                     'message': f'Cuenta {email} procesada ({len(card_results)} tarjetas)',
                     'email': email,
                     'card_results': card_results,
-                    'response': {'screenshot': screenshot_b64},
+                    'response': {
+                        # 🔥 Screenshot del MOMENTO EXACTO de detección
+                        'screenshot': self._last_result_screenshot,
+                        'screenshot_reason': self._last_result_reason,
+                        'screenshot_card': self._last_result_card,
+                    },
                 }
 
             except Exception as e:
@@ -1370,20 +1406,12 @@ class RokuPaymentChecker:
                 continue
 
             finally:
-                # 🛡️ SAFETY NET de cuenta
+                # 🛡️ Safety net
                 try:
                     acc = account_store.get_account(email)
                     if acc and acc.get('status') == 'in_use':
-                        logger.warning(
-                            f"🛡️ Safety net: {email} seguía in_use → liberando"
-                        )
+                        logger.warning(f"🛡️ Safety net: {email} seguía in_use → liberando")
                         account_store.mark_ready(email, "finally_safety_net")
-                except Exception as e:
-                    logger.error(f"❌ Safety net error: {e}")
-
-                # 🧹 Cierre final del contexto/browser/playwright
-                try:
-                    self._cleanup(page, context, browser, playwright)
                 except Exception:
                     pass
 
@@ -1400,7 +1428,7 @@ class RokuPaymentChecker:
 @app.route('/')
 def index():
     return jsonify({
-        "status": "online", "version": "6.3", "mode": "checker-only",
+        "status": "online", "version": "6.4", "mode": "checker-only",
         "engine": "chromium", "provider": "mail.tm",
         "headless": HEADLESS, "account_stats": account_store.stats(),
         "endpoints": {
@@ -1420,7 +1448,7 @@ def index():
 @app.route('/api/health', methods=['GET'])
 def health_check():
     return jsonify({
-        'status': 'online', 'version': '6.3', 'headless': HEADLESS,
+        'status': 'online', 'version': '6.4', 'headless': HEADLESS,
         'account_stats': account_store.stats(),
         'timestamp': datetime.now().isoformat(),
     })
@@ -1573,7 +1601,7 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 8080))
 
     logger.info("=" * 70)
-    logger.info("🔍 DIAGNÓSTICO v6.3")
+    logger.info("🔍 DIAGNÓSTICO v6.4")
     logger.info(f"   HEADLESS raw: '{os.environ.get('HEADLESS', '<NO DEFINIDO>')}'")
     logger.info(f"   DISPLAY raw:  '{os.environ.get('DISPLAY', '<NO DEFINIDO>')}'")
     logger.info(f"   HEADLESS parsed: {HEADLESS}")
@@ -1603,6 +1631,7 @@ if __name__ == '__main__':
 
     logger.info(f"📦 Store: {os.path.abspath(account_store.STORE_FILE)}")
     logger.info(f"📊 Stats: {account_store.stats()}")
-    logger.info(f"🚀 v6.3 puerto {port} | Headless: {HEADLESS}")
-    logger.info(f"🧹 Contexto limpio en cada intento (clear_cookies + clear_permissions)")
+    logger.info(f"🚀 v6.4 puerto {port} | Headless: {HEADLESS}")
+    logger.info(f"📸 Screenshot al momento de detección (no al final)")
+    logger.info(f"⏭️ ERROR_TEMP → siguiente tarjeta sin reintentar")
     app.run(host='0.0.0.0', port=port)
