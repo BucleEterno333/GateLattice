@@ -12,19 +12,14 @@ logger = logging.getLogger(__name__)
 
 class MailTMEmail:
     """
-    Cliente Mail.tm (https://docs.mail.tm).
-    - Sin API key, gratis.
-    - Crea cuenta con password aleatoria y la reutiliza para leer mensajes.
-    - Interfaz compatible con la antigua BoomlifyEmail:
-        create() -> (email_addr, email_id)
-        wait_for_otp(timeout) -> (otp, msg) | (None, None)
-        extract_otp(text) -> otp | None
+    Cliente Mail.tm con soporte para:
+      - Marcar emails como leídos (para ignorar OTPs viejos)
+      - wait_for_otp(ignore_ids=...) para excluir mensajes ya vistos
     """
 
     BASE = "https://api.mail.tm"
 
     def __init__(self, api_key=None, email_id=None, email_addr=None, password=None):
-        # api_key se ignora: Mail.tm no la usa (compatibilidad de firma)
         self.email_id = email_id
         self.email_addr = email_addr
         self.password = password
@@ -33,7 +28,7 @@ class MailTMEmail:
         self.session.headers.update({
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "RokuProd/5.2-mailtm",
+            "User-Agent": "RokuProd/6.2-mailtm",
         })
 
     # ----------------------------------------------------------
@@ -87,11 +82,6 @@ class MailTMEmail:
     # Creación de correo
     # ----------------------------------------------------------
     def create(self, time_option=None, custom_username=None):
-        """
-        Crea una cuenta Mail.tm y devuelve (email_addr, email_id).
-        `email_id` en Mail.tm = email_addr (la cuenta se identifica por address).
-        `time_option` se ignora (Mail.tm no expira por tiempo; compatibilidad).
-        """
         domains = self._get_domains()
         if not domains:
             logger.error("Mail.tm: no se pudo obtener dominio")
@@ -171,7 +161,53 @@ class MailTMEmail:
         return {}
 
     # ----------------------------------------------------------
-    # Parsing de OTP (idéntico al de Boomlify)
+    # 🔥 NUEVO: marcar como leídos para ignorar OTPs viejos
+    # ----------------------------------------------------------
+    def mark_all_seen(self) -> set:
+        """
+        Marca TODOS los mensajes actuales como leídos y retorna sus IDs.
+        Útil para:
+          - Antes del login: excluir emails viejos
+          - Tras un OTP fallido: excluir el que ya intentamos
+
+        Returns:
+            set de IDs de los mensajes marcados
+        """
+        seen_ids = set()
+        if not self._ensure_logged():
+            return seen_ids
+
+        try:
+            r = self.session.get(
+                f"{self.BASE}/messages",
+                params={"page": 1},
+                timeout=20,
+            )
+            if not r.ok:
+                return seen_ids
+            data = r.json()
+            members = data.get("hydra:member") if isinstance(data, dict) else data
+            for msg in members or []:
+                mid = msg.get("id")
+                if not mid:
+                    continue
+                seen_ids.add(mid)
+                try:
+                    self.session.patch(
+                        f"{self.BASE}/messages/{mid}",
+                        json={"seen": True},
+                        timeout=10,
+                    )
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.debug(f"mark_all_seen: {e}")
+
+        logger.info(f"📧 mark_all_seen: {len(seen_ids)} mensajes marcados como leídos")
+        return seen_ids
+
+    # ----------------------------------------------------------
+    # Parsing de OTP
     # ----------------------------------------------------------
     @staticmethod
     def _strip_html(text):
@@ -212,11 +248,27 @@ class MailTMEmail:
                 return code
         return None
 
-    def wait_for_otp(self, timeout=120, poll_interval=4):
+    # ----------------------------------------------------------
+    # 🔥 MODIFICADO: wait_for_otp con ignore_ids
+    # ----------------------------------------------------------
+    def wait_for_otp(self, timeout=120, poll_interval=4, ignore_ids=None):
+        """
+        Espera un OTP nuevo.
+
+        Args:
+            timeout: segundos máximos
+            poll_interval: segundos entre polls
+            ignore_ids: set de IDs a ignorar (emails ya vistos/usados)
+        """
+        ignore_ids = ignore_ids or set()
         start = time.time()
-        processed_ids = set()
+        processed_ids = set(ignore_ids)  # 🔥 arrancamos con los ya vistos
         seen_info = []
-        logger.info(f"📬 Esperando OTP en Mail.tm (timeout {timeout}s)...")
+
+        logger.info(
+            f"📬 Esperando OTP en Mail.tm (timeout {timeout}s, "
+            f"ignorando {len(ignore_ids)} msgs previos)..."
+        )
 
         while time.time() - start < timeout:
             for msg in self.get_messages(limit=20):
@@ -263,5 +315,5 @@ class MailTMEmail:
         return None, None
 
 
-# Alias por compatibilidad con imports antiguos
+# Alias por compatibilidad
 BoomlifyEmail = MailTMEmail

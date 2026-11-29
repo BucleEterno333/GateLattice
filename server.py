@@ -875,6 +875,8 @@ class RokuPaymentChecker:
                 if loc.count() > 0 and loc.is_visible():
                     loc.click()
                     self._human_delay(0.2, 0.4)
+                    loc.fill("")  # 🔥 LIMPIAR primero
+                    self._human_delay(0.1, 0.3)
                     loc.fill(otp)
                     self._human_delay(0.3, 0.6)
                     logger.info("   ✅ OTP rellenado")
@@ -898,16 +900,97 @@ class RokuPaymentChecker:
             except Exception:
                 continue
         return False
+    def _detect_otp_error(self, page):
+        """Detecta si Roku rechazó el OTP: 'código incorrecto', 'invalid code', etc."""
+        error_patterns = [
+            r'c[oó]digo que ingresaste es incorrecto',
+            r'c[oó]digo es incorrecto',
+            r'c[oó]digo incorrecto',
+            r'comprueba el c[oó]digo',
+            r'c[oó]digo inv[áa]lido',
+            r'c[oó]digo no v[áa]lido',
+            r'verifica el c[oó]digo',
+            r'code you entered is incorrect',
+            r'invalid code',
+            r'incorrect code',
+            r'verification code is invalid',
+            r'wrong code',
+        ]
+        for pat in error_patterns:
+            if self._visible_text(page, pat):
+                logger.warning(f"   ⚠️ Error OTP detectado: '{pat}'")
+                return True
+        return False
 
-    def _wait_login_outcome(self, page, email_client: MailTMEmail, timeout=150):
+    def _click_resend_code(self, page):
+        """Intenta clicar 'Reenviar código' si está disponible."""
+        resend_patterns = [
+            'Reenviar código', 'Reenviar el código', 'Enviar de nuevo',
+            'Resend code', 'Resend', 'Send again', 'Reenviar',
+        ]
+
+        # 1) Buscar botón/link por texto
+        for txt in resend_patterns:
+            try:
+                btn = page.get_by_role("button", name=re.compile(txt, re.IGNORECASE)).first
+                if btn.count() > 0 and btn.is_visible():
+                    box = btn.bounding_box()
+                    if box:
+                        self._human_move_to(
+                            page,
+                            box['x'] + box['width'] / 2,
+                            box['y'] + box['height'] / 2,
+                        )
+                        self._human_delay(0.2, 0.5)
+                    btn.click()
+                    logger.info(f"   📨 Clic '{txt}' (reenviar)")
+                    self._human_delay(1.5, 2.5)
+                    return True
+            except Exception:
+                pass
+
+        # 2) Buscar link
+        for txt in resend_patterns:
+            try:
+                link = page.get_by_role("link", name=re.compile(txt, re.IGNORECASE)).first
+                if link.count() > 0 and link.is_visible():
+                    link.click()
+                    logger.info(f"   📨 Clic link '{txt}' (reenviar)")
+                    self._human_delay(1.5, 2.5)
+                    return True
+            except Exception:
+                pass
+
+        # 3) Buscar texto genérico
+        for txt in resend_patterns:
+            try:
+                loc = page.get_by_text(re.compile(txt, re.IGNORECASE)).first
+                if loc.count() > 0 and loc.is_visible():
+                    loc.click()
+                    logger.info(f"   📨 Clic texto '{txt}' (reenviar)")
+                    self._human_delay(1.5, 2.5)
+                    return True
+            except Exception:
+                pass
+
+        logger.warning("   ⚠️ No se encontró botón de reenviar código")
+        return False
+
+    def _wait_login_outcome(self, page, email_client: MailTMEmail, timeout=150,
+                            initial_ignore_ids=None):
         """
-        🔥 v6.1: Post-OTP NO forzamos goto. Si Roku no redirige en
-        POST_OTP_REDIRECT_WAIT segundos → abortamos (screenshot + HTML).
-        Forzar goto = sessionTimeout=true garantizado.
+        🔥 v6.2:
+        - ignora OTPs viejos (initial_ignore_ids)
+        - detecta "código incorrecto"
+        - si falla, marca como leído, reenvía, espera uno nuevo, reintenta
+        - NO fuerza goto post-OTP
         """
         start = time.time()
         otp_attempted = False
         otp_completed_at = None
+        ignored_ids = set(initial_ignore_ids or [])
+        otp_retry_count = 0
+        MAX_OTP_RETRIES = 2
 
         while time.time() - start < timeout:
             try:
@@ -919,28 +1002,82 @@ class RokuPaymentChecker:
             except Exception:
                 pass
 
+            # --- Primer intento de OTP ---
             if not otp_attempted and self._detect_otp_prompt(page):
-                logger.info("🔐 OTP detectado → esperando email...")
+                logger.info("🔐 OTP detectado → esperando email NUEVO...")
                 otp_attempted = True
-                otp, _ = email_client.wait_for_otp(timeout=OTP_WAIT)
+
+                otp, _ = email_client.wait_for_otp(
+                    timeout=OTP_WAIT, ignore_ids=ignored_ids
+                )
                 if not otp:
                     logger.error("   ❌ OTP no llegó")
                     return False
+
                 if not self._fill_otp(page, otp):
                     logger.error("   ❌ No se pudo rellenar OTP")
                     return False
+
                 otp_completed_at = time.time()
                 logger.info(
-                    f"   ⏳ OTP enviado. Esperando redirect NATURAL "
-                    f"(máx {POST_OTP_REDIRECT_WAIT}s)..."
+                    f"   ⏳ OTP enviado. Esperando resultado "
+                    f"(redirect máx {POST_OTP_REDIRECT_WAIT}s)..."
                 )
                 continue
 
-            # 🔥 Si Roku no redirigió → ABORTAR (no forzar)
+            # --- Detectar "código incorrecto" ---
+            if otp_completed_at and self._detect_otp_error(page):
+                logger.warning(
+                    f"   ⚠️ OTP RECHAZADO por Roku (intento {otp_retry_count + 1}/{MAX_OTP_RETRIES + 1})"
+                )
+                if otp_retry_count >= MAX_OTP_RETRIES:
+                    logger.error("   ❌ Máximo de reintentos de OTP alcanzado")
+                    try:
+                        page.screenshot(path='/tmp/otp_error.png', full_page=True)
+                    except Exception:
+                        pass
+                    return False
+
+                # Marcar TODOS como leídos (incluye el que acabamos de fallar)
+                logger.info("   📧 Marcando emails actuales como leídos...")
+                new_ignored = email_client.mark_all_seen()
+                ignored_ids.update(new_ignored)
+
+                # Intentar reenviar código
+                logger.info("   📨 Intentando reenviar código...")
+                resent = self._click_resend_code(page)
+                if not resent:
+                    logger.warning("   ⚠️ No se pudo reenviar, esperando nuevo email de todos modos...")
+
+                # Esperar nuevo OTP (excluyendo todos los viejos)
+                logger.info(
+                    f"   📬 Esperando OTP NUEVO (ignorando {len(ignored_ids)} msgs)..."
+                )
+                otp, _ = email_client.wait_for_otp(
+                    timeout=OTP_WAIT, ignore_ids=ignored_ids
+                )
+                if not otp:
+                    logger.error("   ❌ OTP nuevo no llegó")
+                    return False
+
+                # Rellenar nuevo OTP
+                if not self._fill_otp(page, otp):
+                    logger.error("   ❌ No se pudo rellenar OTP nuevo")
+                    return False
+
+                otp_completed_at = time.time()
+                otp_retry_count += 1
+                logger.info(
+                    f"   ⏳ OTP nuevo enviado (retry {otp_retry_count}). "
+                    f"Esperando resultado..."
+                )
+                continue
+
+            # --- Si pasó tiempo sin redirect tras OTP → abortar ---
             if otp_completed_at and (time.time() - otp_completed_at > POST_OTP_REDIRECT_WAIT):
                 logger.error(
                     f"   ❌ Roku NO redirigió tras {POST_OTP_REDIRECT_WAIT}s. "
-                    f"URL: {page.url} — Sesión probablemente inválida."
+                    f"URL: {page.url}"
                 )
                 try:
                     page.screenshot(path='/tmp/login_timeout.png', full_page=True)
@@ -955,7 +1092,6 @@ class RokuPaymentChecker:
 
         logger.error(f"   ❌ Timeout esperando login. URL: {page.url}")
         return False
-
     def _check_keep_logged_in(self, page):
         logger.info("🔒 Checkbox 'Mantener sesión iniciada'...")
         text_patterns = [
@@ -1098,6 +1234,15 @@ class RokuPaymentChecker:
 
         self._check_keep_logged_in(page)
 
+        # 🔥 SNAPSHOT: marcar todos los emails actuales como leídos
+        #    antes de hacer login, para que wait_for_otp solo vea el NUEVO
+        logger.info("📧 Marcando emails existentes como leídos (para ignorar OTPs viejos)...")
+        try:
+            initial_ignored = email_client.mark_all_seen()
+        except Exception as e:
+            logger.warning(f"⚠️ No se pudo hacer snapshot de emails: {e}")
+            initial_ignored = set()
+
         submitted = False
         for txt in ['Sign In', 'Iniciar sesión', 'Iniciar Sesión', 'Log In', 'Login',
                     'Continuar', 'Submit']:
@@ -1121,8 +1266,11 @@ class RokuPaymentChecker:
         if not submitted:
             return False
 
-        return self._wait_login_outcome(page, email_client, timeout=OTP_WAIT + 30)
-
+        return self._wait_login_outcome(
+            page, email_client,
+            timeout=OTP_WAIT + 30,
+            initial_ignore_ids=initial_ignored,
+        )
     # ==================================================================
     # PAYMENT FLOW v6.1 — sin sleeps largos
     # ==================================================================
