@@ -1,25 +1,23 @@
-FROM mcr.microsoft.com/playwright:focal
+# ✅ Imagen oficial Python + Playwright (Python preinstalado + Chromium/Firefox/WebKit preinstalados)
+# La versión DEBE coincidir con requirements.txt (playwright==1.46.1)
+FROM mcr.microsoft.com/playwright/python:v1.46.1-focal
 
 WORKDIR /app
 
-# Instalar Python y pip
-RUN apt-get update && apt-get install -y python3 python3-pip && rm -rf /var/lib/apt/lists/*
-
-# Crear enlace simbólico para 'python'
-RUN ln -s /usr/bin/python3 /usr/bin/python
-
-# Copiar requirements y instalar
+# Copiar requirements primero (mejor caché de capas)
 COPY requirements.txt .
-RUN pip3 install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Copiar código
 COPY . .
 
-# Instalar Firefox (ya debería estar, pero por si)
-RUN playwright install firefox
+# Verificar que Chromium esté disponible (la imagen ya lo trae, esto es solo sanity check)
+RUN python -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print('Chromium path:', p.chromium.executable_path); p.stop()"
 
 EXPOSE 8080
 ENV HEADLESS=true
 ENV PORT=8080
+ENV PYTHONUNBUFFERED=1
 
+# ⚠️ Asegúrate de que tu archivo principal se llame "server.py" — si es "app.py", cámbialo aquí
 CMD ["python", "server.py"]

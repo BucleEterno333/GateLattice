@@ -9,12 +9,10 @@
   "env": {
     "FLASK_ENV": "production",
     "HEADLESS": "true",
-    "DONATION_AMOUNT": "50",
-    "MAX_WORKERS": "5",
-    "API_KEY_2CAPTCHA": "",
-    "EDUPAM_DONOR_NAME": "Juan",
-    "EDUPAM_DONOR_LASTNAME": "Perez",
-    "EDUPAM_DONOR_EMAIL": "juan.perez@example.com"
+    "CAPTCHA_WAIT": "180",
+    "MAX_RETRIES_PER_CARD": "3",
+    "MAX_SIGNUP_RETRIES": "5",
+    "ROKU_SIGNUP_URL": "https://my.roku.com/signup?next=https%3A%2F%2Fwww.roku.com%2F"
   },
   "resources": {
     "cpu": "2000m",
