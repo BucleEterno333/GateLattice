@@ -1,4 +1,6 @@
-FROM mcr.microsoft.com/playwright:v1.46.1-focal
+# ✅ Imagen v1.46.0-focal (existe en el registro de Microsoft)
+# La versión DEBE coincidir con requirements.txt (playwright==1.46.0)
+FROM mcr.microsoft.com/playwright:v1.46.0-focal
 
 WORKDIR /app
 
@@ -8,7 +10,7 @@ RUN apt-get update && apt-get install -y python3 python3-pip && rm -rf /var/lib/
 # Crear enlace simbólico para 'python'
 RUN ln -s /usr/bin/python3 /usr/bin/python
 
-# Copiar requirements y instalar
+# Copiar requirements e instalar
 COPY requirements.txt .
 RUN pip3 install --no-cache-dir -r requirements.txt
 
