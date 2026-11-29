@@ -1,4 +1,4 @@
-Flask==2.3.3
-Flask-CORS==4.0.0
-playwright==1.46.0
+flask==2.3.3
+flask-cors==4.0.0
+playwright==1.46.1
 requests==2.31.0
