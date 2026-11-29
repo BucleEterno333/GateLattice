@@ -2,7 +2,7 @@
 import os
 import json
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, List, Dict
 
 STORE_FILE = os.environ.get('ACCOUNT_STORE_FILE', 'accounts.json')
@@ -204,4 +204,28 @@ def reset_expired(notes: str = "manual reset") -> int:
                 acc["updated_at"] = datetime.now().isoformat()
                 count += 1
         _save(data)
+    return count
+
+
+def recover_stale_in_use(minutes: int = 10, notes: str = "auto_recovered_stale") -> int:
+    """
+    Devuelve a 'ready' las cuentas en 'in_use' cuyo last_used_at tenga
+    más de `minutes` minutos. Recupera cuentas colgadas cuando un proceso
+    murió mid-check o el pod se reinició.
+    """
+    cutoff = (datetime.now() - timedelta(minutes=minutes)).isoformat()
+    count = 0
+    with _lock:
+        data = _load()
+        for acc in data["accounts"]:
+            if acc["status"] != "in_use":
+                continue
+            last = acc.get("last_used_at") or acc.get("updated_at") or ""
+            if last and last < cutoff:
+                acc["status"] = "ready"
+                acc["notes"] = notes
+                acc["updated_at"] = datetime.now().isoformat()
+                count += 1
+        if count:
+            _save(data)
     return count
