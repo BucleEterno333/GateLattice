@@ -8,14 +8,16 @@
   "port": 8080,
   "env": {
     "FLASK_ENV": "production",
-    "HEADLESS": "true",
-    "CAPTCHA_WAIT": "180",
-    "MAX_RETRIES_PER_CARD": "3",
-    "MAX_SIGNUP_RETRIES": "5",
+    "HEADLESS": "false",
+    "PYTHONUNBUFFERED": "1",
+    "DISPLAY": ":99",
     "OTP_WAIT": "120",
+    "MAX_RETRIES_PER_CARD": "2",
     "MAX_ACCOUNT_RETRIES": "3",
-    "ROKU_SIGNUP_URL": "https://my.roku.com/signup?next=https%3A%2F%2Fwww.roku.com%2F",
-    "ACCOUNT_STORE_FILE": "accounts.json"
+    "POST_OTP_REDIRECT_WAIT": "45",
+    "POST_LOGIN_SETTLE": "3",
+    "POST_REDIRECT_RETRY_WAIT": "10",
+    "ACCOUNT_STORE_FILE": "/data/accounts.json"
   },
   "resources": {
     "cpu": "2000m",
