@@ -11,12 +11,6 @@ logger = logging.getLogger(__name__)
 
 
 class MailTMEmail:
-    """
-    Cliente Mail.tm con soporte para:
-      - Marcar emails como leídos (para ignorar OTPs viejos)
-      - wait_for_otp(ignore_ids=...) para excluir mensajes ya vistos
-    """
-
     BASE = "https://api.mail.tm"
 
     def __init__(self, api_key=None, email_id=None, email_addr=None, password=None):
@@ -31,13 +25,9 @@ class MailTMEmail:
             "User-Agent": "RokuProd/6.2-mailtm",
         })
 
-    # ----------------------------------------------------------
-    # Internos
-    # ----------------------------------------------------------
     @staticmethod
     def _rand_password(n=14):
-        alphabet = string.ascii_letters + string.digits
-        return "".join(random.choices(alphabet, k=n))
+        return "".join(random.choices(string.ascii_letters + string.digits, k=n))
 
     def _get_domains(self):
         try:
@@ -45,9 +35,7 @@ class MailTMEmail:
             r.raise_for_status()
             data = r.json()
             members = data.get("hydra:member") if isinstance(data, dict) else data
-            if not members:
-                return []
-            return [d["domain"] for d in members if d.get("isActive", True)]
+            return [d["domain"] for d in (members or []) if d.get("isActive", True)]
         except Exception as e:
             logger.warning(f"Mail.tm domains error: {e}")
             return []
@@ -78,9 +66,6 @@ class MailTMEmail:
             return False
         return bool(self._login(self.email_addr, self.password))
 
-    # ----------------------------------------------------------
-    # Creación de correo
-    # ----------------------------------------------------------
     def create(self, time_option=None, custom_username=None):
         domains = self._get_domains()
         if not domains:
@@ -89,10 +74,9 @@ class MailTMEmail:
 
         for attempt in range(1, 5):
             domain = random.choice(domains)
-            if custom_username:
-                username = custom_username
-            else:
-                username = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
+            username = custom_username or "".join(
+                random.choices(string.ascii_lowercase + string.digits, k=12)
+            )
             address = f"{username}@{domain}"
             password = self._rand_password()
 
@@ -114,26 +98,20 @@ class MailTMEmail:
                 continue
 
             data = r.json()
-            email_id = data.get("id") or address
-            email_addr = data.get("address") or address
-
-            self.email_id = email_id
-            self.email_addr = email_addr
+            self.email_id = data.get("id") or address
+            self.email_addr = data.get("address") or address
             self.password = password
 
-            if not self._login(email_addr, password):
+            if not self._login(self.email_addr, password):
                 logger.error("Mail.tm: cuenta creada pero login falló")
                 continue
 
-            logger.info(f"📧 Mail.tm: {email_addr} (id={email_id})")
-            return email_addr, email_id
+            logger.info(f"📧 Mail.tm: {self.email_addr} (id={self.email_id})")
+            return self.email_addr, self.email_id
 
         logger.error("Mail.tm: no se pudo crear cuenta tras reintentos")
         return None, None
 
-    # ----------------------------------------------------------
-    # Lectura de mensajes
-    # ----------------------------------------------------------
     def get_messages(self, limit=20, offset=0):
         if not self._ensure_logged():
             return []
@@ -160,19 +138,8 @@ class MailTMEmail:
             logger.debug(f"Mail.tm detail {msg_id}: {e}")
         return {}
 
-    # ----------------------------------------------------------
-    # 🔥 NUEVO: marcar como leídos para ignorar OTPs viejos
-    # ----------------------------------------------------------
     def mark_all_seen(self) -> set:
-        """
-        Marca TODOS los mensajes actuales como leídos y retorna sus IDs.
-        Útil para:
-          - Antes del login: excluir emails viejos
-          - Tras un OTP fallido: excluir el que ya intentamos
-
-        Returns:
-            set de IDs de los mensajes marcados
-        """
+        """Marca TODOS los mensajes actuales como leídos. Retorna sus IDs."""
         seen_ids = set()
         if not self._ensure_logged():
             return seen_ids
@@ -203,12 +170,9 @@ class MailTMEmail:
         except Exception as e:
             logger.debug(f"mark_all_seen: {e}")
 
-        logger.info(f"📧 mark_all_seen: {len(seen_ids)} mensajes marcados como leídos")
+        logger.info(f"📧 mark_all_seen: {len(seen_ids)} mensajes marcados")
         return seen_ids
 
-    # ----------------------------------------------------------
-    # Parsing de OTP
-    # ----------------------------------------------------------
     @staticmethod
     def _strip_html(text):
         if not text:
@@ -217,16 +181,13 @@ class MailTMEmail:
         text = re.sub(r'<script[^>]*>.*?</script>', ' ', text, flags=re.DOTALL | re.IGNORECASE)
         text = re.sub(r'<[^>]+>', ' ', text)
         text = html.unescape(text)
-        text = re.sub(r'\s+', ' ', text).strip()
-        return text
+        return re.sub(r'\s+', ' ', text).strip()
 
     @staticmethod
     def _is_bad_code(code):
         if not code or len(code) < 4:
             return True
-        if len(set(code)) == 1:
-            return True
-        return False
+        return len(set(code)) == 1
 
     @classmethod
     def extract_otp(cls, text):
@@ -239,35 +200,23 @@ class MailTMEmail:
         ]
         for p in patterns:
             for m in re.finditer(p, clean, re.IGNORECASE):
-                code = m.group(1)
-                if not cls._is_bad_code(code):
-                    return code
+                if not cls._is_bad_code(m.group(1)):
+                    return m.group(1)
         for m in re.finditer(r'(?<![#\w])(\d{6})(?!\w)', clean):
-            code = m.group(1)
-            if not cls._is_bad_code(code):
-                return code
+            if not cls._is_bad_code(m.group(1)):
+                return m.group(1)
         return None
 
-    # ----------------------------------------------------------
-    # 🔥 MODIFICADO: wait_for_otp con ignore_ids
-    # ----------------------------------------------------------
     def wait_for_otp(self, timeout=120, poll_interval=4, ignore_ids=None):
-        """
-        Espera un OTP nuevo.
-
-        Args:
-            timeout: segundos máximos
-            poll_interval: segundos entre polls
-            ignore_ids: set de IDs a ignorar (emails ya vistos/usados)
-        """
+        """Espera un OTP NUEVO (ignora los IDs en ignore_ids)."""
         ignore_ids = ignore_ids or set()
         start = time.time()
-        processed_ids = set(ignore_ids)  # 🔥 arrancamos con los ya vistos
+        processed_ids = set(ignore_ids)
         seen_info = []
 
         logger.info(
-            f"📬 Esperando OTP en Mail.tm (timeout {timeout}s, "
-            f"ignorando {len(ignore_ids)} msgs previos)..."
+            f"📬 Esperando OTP (timeout {timeout}s, "
+            f"ignorando {len(ignore_ids)} msgs)..."
         )
 
         while time.time() - start < timeout:
@@ -279,7 +228,6 @@ class MailTMEmail:
 
                 detail = self._get_message_detail(mid) or msg
                 subject = (detail.get("subject") or "").lower()
-
                 body_text = detail.get("text") or ""
                 body_html = ""
                 if isinstance(detail.get("html"), list):
@@ -287,33 +235,20 @@ class MailTMEmail:
                 elif isinstance(detail.get("html"), str):
                     body_html = detail["html"]
 
-                from_addr = ""
                 from_obj = detail.get("from") or {}
-                if isinstance(from_obj, dict):
-                    from_addr = (from_obj.get("address") or "").lower()
+                from_addr = (from_obj.get("address") or "").lower() if isinstance(from_obj, dict) else ""
 
-                body = body_text + " " + body_html
-                otp = self.extract_otp(body)
+                otp = self.extract_otp(body_text + " " + body_html)
                 if otp:
                     logger.info(f"   ✅ OTP encontrado: {otp}")
                     logger.info(f"      from: {from_addr[:60]}")
                     logger.info(f"      subject: {subject[:80]}")
                     return otp, detail
 
-                info_key = (from_addr, subject)
-                if info_key not in seen_info:
-                    seen_info.append(info_key)
-                    logger.info(
-                        f"   ⏭️ Email sin código: from='{from_addr[:40]}' subj='{subject[:70]}'"
-                    )
-
             time.sleep(poll_interval)
 
         logger.warning(f"   ⚠️ OTP no llegó en {timeout}s")
-        for f, s in seen_info:
-            logger.warning(f"      - from='{f[:40]}' subj='{s[:80]}'")
         return None, None
 
 
-# Alias por compatibilidad
 BoomlifyEmail = MailTMEmail

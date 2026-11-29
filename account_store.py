@@ -7,7 +7,6 @@ from typing import Optional, List, Dict
 
 STORE_FILE = os.environ.get('ACCOUNT_STORE_FILE', 'accounts.json')
 _lock = threading.Lock()
-
 VERSION = 2
 
 
@@ -17,10 +16,8 @@ def _load() -> Dict:
     try:
         with open(STORE_FILE, 'r', encoding='utf-8') as f:
             data = json.load(f)
-            if "accounts" not in data:
-                data["accounts"] = []
-            if "version" not in data:
-                data["version"] = VERSION
+            data.setdefault("accounts", [])
+            data.setdefault("version", VERSION)
             return data
     except Exception:
         return {"accounts": [], "version": VERSION}
@@ -33,25 +30,16 @@ def _save(data: Dict):
     os.replace(tmp, STORE_FILE)
 
 
-def add_account(
-    email: str,
-    email_id: str,
-    password: str,
-    extra: Optional[Dict] = None,
-    mailtm_password: Optional[str] = None,
-    email_provider: str = "mailtm",
-) -> Dict:
+def add_account(email, email_id, password, extra=None,
+                mailtm_password=None, email_provider="mailtm"):
     with _lock:
         data = _load()
         now = datetime.now().isoformat()
-
         for acc in data["accounts"]:
             if acc["email"] == email:
                 acc.update({
-                    "email_id": email_id,
-                    "password": password,
-                    "status": "ready",
-                    "updated_at": now,
+                    "email_id": email_id, "password": password,
+                    "status": "ready", "updated_at": now,
                     "email_provider": email_provider,
                 })
                 if mailtm_password:
@@ -62,16 +50,11 @@ def add_account(
                 return acc
 
         acc = {
-            "email": email,
-            "email_id": email_id,
-            "password": password,
+            "email": email, "email_id": email_id, "password": password,
             "mailtm_password": mailtm_password or "",
-            "email_provider": email_provider,
-            "status": "ready",
-            "created_at": now,
-            "updated_at": now,
-            "last_used_at": None,
-            "notes": "",
+            "email_provider": email_provider, "status": "ready",
+            "created_at": now, "updated_at": now,
+            "last_used_at": None, "notes": "",
         }
         if extra:
             acc.update(extra)
@@ -80,7 +63,16 @@ def add_account(
         return acc
 
 
-def get_next_ready(exclude_emails: Optional[List[str]] = None) -> Optional[Dict]:
+def get_account(email: str) -> Optional[Dict]:
+    with _lock:
+        data = _load()
+        for acc in data["accounts"]:
+            if acc["email"] == email:
+                return dict(acc)
+    return None
+
+
+def get_next_ready(exclude_emails=None):
     exclude_emails = exclude_emails or []
     with _lock:
         data = _load()
@@ -93,7 +85,7 @@ def get_next_ready(exclude_emails: Optional[List[str]] = None) -> Optional[Dict]
     return None
 
 
-def mark_used(email: str, success: bool = True, notes: str = ""):
+def mark_used(email, success=True, notes=""):
     with _lock:
         data = _load()
         for acc in data["accounts"]:
@@ -105,7 +97,7 @@ def mark_used(email: str, success: bool = True, notes: str = ""):
                 return
 
 
-def mark_expired(email: str, notes: str = ""):
+def mark_expired(email, notes=""):
     with _lock:
         data = _load()
         for acc in data["accounts"]:
@@ -117,7 +109,7 @@ def mark_expired(email: str, notes: str = ""):
                 return
 
 
-def mark_ready(email: str, notes: str = ""):
+def mark_ready(email, notes=""):
     with _lock:
         data = _load()
         for acc in data["accounts"]:
@@ -130,7 +122,20 @@ def mark_ready(email: str, notes: str = ""):
                 return
 
 
-def stats() -> Dict:
+def force_ready(email: str, notes: str = "force_ready_manual") -> bool:
+    with _lock:
+        data = _load()
+        for acc in data["accounts"]:
+            if acc["email"] == email:
+                acc["status"] = "ready"
+                acc["notes"] = notes
+                acc["updated_at"] = datetime.now().isoformat()
+                _save(data)
+                return True
+    return False
+
+
+def stats():
     with _lock:
         data = _load()
     counts = {}
@@ -140,7 +145,7 @@ def stats() -> Dict:
     return {"total": len(data["accounts"]), "by_status": counts}
 
 
-def list_accounts(status: Optional[str] = None) -> List[Dict]:
+def list_accounts(status=None):
     with _lock:
         data = _load()
     if status:
@@ -148,7 +153,7 @@ def list_accounts(status: Optional[str] = None) -> List[Dict]:
     return data["accounts"]
 
 
-def export_ready() -> Dict:
+def export_ready():
     with _lock:
         data = _load()
     return {
@@ -158,7 +163,7 @@ def export_ready() -> Dict:
     }
 
 
-def import_accounts(accounts: List[Dict]) -> Dict:
+def import_accounts(accounts):
     added = updated = 0
     with _lock:
         data = _load()
@@ -179,7 +184,7 @@ def import_accounts(accounts: List[Dict]) -> Dict:
     return {"added": added, "updated": updated}
 
 
-def reset_in_use(notes: str = "manual reset") -> int:
+def reset_in_use(notes="manual reset"):
     count = 0
     with _lock:
         data = _load()
@@ -193,7 +198,7 @@ def reset_in_use(notes: str = "manual reset") -> int:
     return count
 
 
-def reset_expired(notes: str = "manual reset") -> int:
+def reset_expired(notes="manual reset"):
     count = 0
     with _lock:
         data = _load()
@@ -207,11 +212,11 @@ def reset_expired(notes: str = "manual reset") -> int:
     return count
 
 
-def recover_stale_in_use(minutes: int = 10, notes: str = "auto_recovered_stale") -> int:
+def recover_stale_in_use(minutes: int = 2, notes: str = "auto_recovered") -> int:
     """
     Devuelve a 'ready' las cuentas en 'in_use' cuyo last_used_at tenga
-    más de `minutes` minutos. Recupera cuentas colgadas cuando un proceso
-    murió mid-check o el pod se reinició.
+    más de `minutes` minutos. Con 2 min es suficiente: un check completo
+    tarda <90s, si tarda más es que el proceso murió.
     """
     cutoff = (datetime.now() - timedelta(minutes=minutes)).isoformat()
     count = 0
