@@ -1,10 +1,15 @@
-# server.py — v7.5
+# server.py — v7.6
 #  · Worker dedicado Playwright (fix thread-safety → modal persiste entre requests)
 #  · DEAD → NO cierra modal; siguiente tarjeta solo replace 16 dígitos + fecha + Guardar
 #  · LIVE → cierra modal (se reabre para la siguiente)
 #  · Screenshot SIEMPRE, capturado ANTES de cerrar Playwright
 #  · Login fill con wait_for (input#email/input#password)
 #  · Sin cooldown de cuentas
+#  · 🔌 Proxy Smartproxy con rotación de IP por sesión
+#  · 🛡️ v7.6: reload timeout → abortar (no colgar el worker)
+#  · 🛡️ v7.6: _w_close_session con timeouts + pkill fallback
+#  · 🛡️ v7.6: worker timeout 180s (era 900), Retry-After 60 (era 10)
+#  · 🛡️ v7.6: /api/cancel-current para cancelación real desde el front
 import os
 import re
 import time
@@ -15,6 +20,7 @@ import threading
 import queue
 import uuid
 import secrets
+import subprocess
 from datetime import datetime
 from flask import Flask, request, jsonify
 from flask_cors import CORS
@@ -64,7 +70,6 @@ def _build_proxy_config():
         return None
     username = PROXY_USER
     if PROXY_ROTATE_SESSION and username:
-        # Smartproxy: session-XXXX para sticky IP. Cambiar ID → nueva IP.
         if '_session-' not in username:
             username = f"{username}_session-{secrets.token_hex(6)}"
     return {
@@ -206,6 +211,24 @@ def _submit_to_worker(func, *args, timeout=900, **kwargs):
     raise TimeoutError(f"Worker timeout after {timeout}s")
 
 
+def _kill_orphan_chromium(reason=""):
+    """
+    v7.6: si browser.close() falla o el worker está colgado,
+    matar procesos chromium huérfanos de Playwright.
+    """
+    try:
+        r = subprocess.run(
+            ['pkill', '-9', '-f', 'chrom.*--disable-blink-features=AutomationControlled'],
+            timeout=5, capture_output=True
+        )
+        if r.returncode == 0:
+            logger.warning(f"🔪 Chromium huérfano killed ({reason or 'manual'})")
+        return True
+    except Exception as e:
+        logger.debug(f"pkill failed: {e}")
+        return False
+
+
 # ── operaciones que corren DENTRO del worker ─────────────────
 def _w_create_session():
     tried = []
@@ -226,7 +249,6 @@ def _w_create_session():
             browser = checker._launch_browser(playwright)
             ua = checker._random_user_agent()
             vp = checker._random_viewport()
-            # 🔌 Proxy (se crea uno nuevo por sesión → IP nueva si rotate)
             proxy_config = _build_proxy_config()
             context_kwargs = dict(
                 user_agent=ua, viewport=vp, locale='es-MX',
@@ -285,6 +307,10 @@ def _w_create_session():
 
 
 def _w_close_session(reason="session_closed"):
+    """
+    v7.6: cada close() con timeout de thread. Si browser no cierra,
+    forzamos pkill de chromium huérfano.
+    """
     if _worker_state['page']:
         email = _worker_state['account_email']
         logger.info(f"🔒 Cerrando sesión de {email} (reason={reason})")
@@ -294,17 +320,35 @@ def _w_close_session(reason="session_closed"):
                 logger.info(f"🔓 {email} → ready")
         except Exception as e:
             logger.warning(f"⚠️ No se pudo marcar ready: {e}")
-    for key, closer in [
-        ('page', lambda o: o.close()),
-        ('context', lambda o: o.close()),
-        ('browser', lambda o: o.close()),
-        ('playwright', lambda o: o.stop()),
-    ]:
-        try:
-            if _worker_state[key]:
-                closer(_worker_state[key])
-        except Exception:
-            pass
+
+    def _close_with_timeout(obj, closer, name, tmo_s):
+        if not obj:
+            return True
+        done = threading.Event()
+
+        def _run():
+            try:
+                closer(obj)
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        if not done.wait(timeout=tmo_s):
+            logger.warning(f"⚠️ {name}.close() timeout tras {tmo_s}s → colgado")
+            return False
+        return True
+
+    _close_with_timeout(_worker_state.get('page'), lambda o: o.close(), 'page', 8)
+    _close_with_timeout(_worker_state.get('context'), lambda o: o.close(), 'context', 8)
+    ok_browser = _close_with_timeout(_worker_state.get('browser'), lambda o: o.close(), 'browser', 12)
+    _close_with_timeout(_worker_state.get('playwright'), lambda o: o.stop(), 'playwright', 8)
+
+    if not ok_browser:
+        _kill_orphan_chromium(reason=reason)
+
     _worker_state.update({
         'checker': None, 'playwright': None, 'browser': None,
         'context': None, 'page': None, 'account_email': None,
@@ -371,7 +415,6 @@ def _w_process_payment(cards):
         )
     except Exception as e:
         logger.error(f"❌ Error en payment: {e}")
-        # 🔑 capturar ANTES de cerrar
         try:
             checker._ensure_screenshot(page, f"exception_{str(e)[:30]}")
         except Exception:
@@ -386,7 +429,7 @@ def _w_process_payment(cards):
             'screenshot_card': checker._last_result_card,
         }
 
-    # 🔑 v7.5: screenshot SIEMPRE, ANTES de cualquier cierre
+    # screenshot SIEMPRE, ANTES de cualquier cierre
     try:
         checker._ensure_screenshot(page, close_reason or "batch_end")
     except Exception:
@@ -438,7 +481,7 @@ def _w_end_session():
 
 
 # =====================================================================
-# CHECKER — v7.5
+# CHECKER — v7.6
 # =====================================================================
 class RokuPaymentChecker:
     PAYMENT_PAUSE = 0.8
@@ -478,7 +521,6 @@ class RokuPaymentChecker:
             logger.debug(f"debug_shot failed: {e}")
 
     def _capture_result_state(self, page, card_last4, reason):
-        """Captura base64 + PNG disco. Reintenta si la conexión está lenta."""
         for attempt in range(3):
             try:
                 ss = page.screenshot(full_page=True, timeout=5000)
@@ -580,7 +622,6 @@ class RokuPaymentChecker:
             url = (page.url or "").lower()
             if _url_is_auth(url):
                 return False
-            # señales directas
             for sel in [
                 'button:has-text("Actualizar métodos de pago")',
                 '[data-cy="payment-title"]',
@@ -596,7 +637,6 @@ class RokuPaymentChecker:
                         return True
                 except Exception:
                     pass
-            # 🔑 v7.5: cualquier dialog de Roku Pay con contenido de tarjeta
             try:
                 dialogs = page.locator('[role="dialog"]')
                 for i in range(min(dialogs.count(), 3)):
@@ -643,7 +683,6 @@ class RokuPaymentChecker:
                     return 'auth'
                 if self._page_is_logged_in(page):
                     return 'logged_in'
-                # si es payment, darle más tiempo
                 if 'payment/account' in url:
                     time.sleep(0.3)
                     continue
@@ -681,7 +720,6 @@ class RokuPaymentChecker:
         return None
 
     def _force_fill(self, locator, value):
-        """Fill robusto: click, clear por triple, fill. Retry con type como fallback."""
         try:
             locator.click(timeout=3000)
         except Exception:
@@ -810,7 +848,6 @@ class RokuPaymentChecker:
         return False
 
     def _modal_is_open(self, page):
-        """v7.5: detectar CUALQUIER modal de tarjeta visible (incluye modo DEAD)."""
         for sel in [
             'input#roku-pay-card-form-number',
             'input[data-cy="roku-pay-card-form-number-input"]',
@@ -827,7 +864,6 @@ class RokuPaymentChecker:
                     return True
             except Exception:
                 pass
-        # fallback: role=dialog con contenido de tarjeta
         try:
             dialogs = page.locator('[role="dialog"]')
             for i in range(min(dialogs.count(), 3)):
@@ -951,7 +987,6 @@ class RokuPaymentChecker:
                 return True
             if st == 'auth':
                 return False
-            # 🔑 v7.5: URL de payment, DOM sin señales → intentar re-goto con más paciencia
             logger.info("   ℹ️ payment URL sin señales → re-goto")
             try:
                 page.goto(ROKU_PAYMENT_URL, wait_until='domcontentloaded', timeout=20000)
@@ -959,11 +994,10 @@ class RokuPaymentChecker:
                 st = self._wait_for_login_state(page, timeout_s=5)
                 if st == 'auth':
                     return False
-                return True  # logged_in o unknown → asumir OK
+                return True
             except Exception:
                 return False
 
-        # navegación normal
         if 'my.roku.com/account' not in page.url.lower():
             if 'my.roku.com' not in page.url.lower():
                 try:
@@ -1025,13 +1059,10 @@ class RokuPaymentChecker:
         return st in ('logged_in', 'unknown')
 
     def _ensure_modal_ready(self, page, account_info=None):
-        """v7.5: modal-first. Si YA está abierto → no toca nada."""
-        # 🔑 PASO 1
         if self._modal_is_open(page):
             logger.info("   ✅ Modal YA abierto → reutilizando")
             return True
 
-        # 🔑 PASO 2: navegar
         if not self._navigate_to_payment_page(page, account_info=account_info):
             logger.error("   ❌ No llegamos a payment")
             self._debug_shot(page, "nav_failed_final")
@@ -1041,19 +1072,23 @@ class RokuPaymentChecker:
             logger.info("   ✅ Modal abierto tras navegar")
             return True
 
-        # 🔑 PASO 3: abrir
         self._debug_shot(page, "panel_before_open")
         if self._open_panel_any(page):
             self._debug_shot(page, "panel_opened_first_try")
             return True
 
-        # 🔑 PASO 4: reload + relogin + retry
         logger.warning("   ⚠️ Panel no abre → reload + retry")
+        reload_ok = False
         try:
             page.reload(wait_until='domcontentloaded', timeout=15000)
+            reload_ok = True
             self._human_delay(0.8, 1.5)
         except Exception as e:
             logger.warning(f"   ⚠️ Reload falló: {e}")
+
+        if not reload_ok:
+            logger.error("   ❌ Reload timeout → página muerta, abortando")
+            return False
 
         if self._page_is_auth(page):
             if account_info and not self._ensure_login_after_reload(page, account_info):
@@ -1365,7 +1400,6 @@ class RokuPaymentChecker:
             mark_done.wait(timeout=5)
             return True
 
-        # 🔑 v7.5: wait_for input#email (por la transición /signout → /signin)
         logger.info("   ⏳ Esperando input email...")
         email_loc = self._wait_for_input(page, [
             'input#email',
@@ -1390,7 +1424,6 @@ class RokuPaymentChecker:
             'input#password', 'input[type="password"]', 'input[name="password"]',
         ], timeout_s=2)
         if password_loc is None:
-            # paso a paso
             for txt in ['Next', 'Siguiente', 'Continue', 'Continuar']:
                 try:
                     btn = page.get_by_role("button", name=re.compile(txt, re.IGNORECASE))
@@ -1448,7 +1481,7 @@ class RokuPaymentChecker:
             initial_ignore_ids=initial_ignored,
         )
 
-    # ── PAYMENT FLOW v7.5 ────────────────────────────────────
+    # ── PAYMENT FLOW v7.6 ────────────────────────────────────
     def _process_payment(self, page, cards, account_info=None):
         PP = self.PAYMENT_PAUSE
         logger.info(f"💰 Iniciando pago ({len(cards)} tarjeta(s))...")
@@ -1480,8 +1513,6 @@ class RokuPaymentChecker:
 
             for attempt in range(1, MAX_RETRIES_PER_CARD + 1):
                 try:
-                    # v7.5: si el modal se cerró (solo debería pasar tras LIVE),
-                    # re-abrir con la lógica modal-first
                     if not self._modal_is_open(page):
                         logger.info("   📂 Modal cerrado → reabriendo...")
                         if not self._ensure_modal_ready(page, account_info=account_info):
@@ -1489,7 +1520,6 @@ class RokuPaymentChecker:
                             break
                         self._human_delay(PP * 0.5, PP)
 
-                    # SÓLO replace dígitos + fecha (ya está el modal abierto)
                     if not self._fill_card_number_smart(page, card_number):
                         logger.warning("   ⚠️ Falló fill número")
                         if attempt < MAX_RETRIES_PER_CARD:
@@ -1520,7 +1550,6 @@ class RokuPaymentChecker:
                     final_reason = reason
 
                     if status == 'LIVE':
-                        # 🔑 tras LIVE SÍ cerramos el modal (siguiente tarjeta lo reabrirá)
                         has_live = True
                         try:
                             self._close_modal_x(page)
@@ -1529,20 +1558,28 @@ class RokuPaymentChecker:
                         break
 
                     elif status == 'DEAD':
-                        # 🔑 tras DEAD NO tocamos nada: el modal sigue abierto
-                        #    la siguiente tarjeta solo hará replace de 16 dígitos
                         logger.info("   ℹ️ DEAD → modal queda abierto para siguiente tarjeta")
                         break
 
                     elif status == 'ERROR_TEMP':
                         logger.info("   ⚠️ ERROR_TEMP → cerrar modal, reload")
                         self._close_modal_x(page)
+                        reload_ok = False
                         try:
-                            page.reload(wait_until='domcontentloaded', timeout=20000)
+                            page.reload(wait_until='domcontentloaded', timeout=15000)
+                            reload_ok = True
                         except Exception as e:
                             logger.warning(f"   ⚠️ Reload falló: {e}")
-                        self._human_delay(0.6, 1.2)
 
+                        # 🔑 v7.6: si reload falla, la página está MUERTA
+                        #          → no volver a tocarla, cerrar sesión YA
+                        if not reload_ok:
+                            logger.error("   ❌ Reload timeout → página muerta, abortando sesión")
+                            final_reason = 'reload_timeout_page_dead'
+                            close_reason = 'reload_timeout_page_dead'
+                            break
+
+                        self._human_delay(0.6, 1.2)
                         if account_info and self._page_is_auth(page):
                             if not self._ensure_login_after_reload(page, account_info):
                                 final_reason = 'relogin_failed'
@@ -1582,6 +1619,10 @@ class RokuPaymentChecker:
                 )
                 if self._consecutive_temp_errors >= MAX_CONSECUTIVE_TEMP_ERRORS:
                     close_reason = 'consecutive_temp_errors'
+                    logger.warning(
+                        f"🚪 {MAX_CONSECUTIVE_TEMP_ERRORS} ERROR_TEMP consecutivos "
+                        f"→ cerrando sesión para rotar IP"
+                    )
                     break
             else:
                 if self._consecutive_temp_errors > 0:
@@ -1601,12 +1642,12 @@ class RokuPaymentChecker:
 
 
 # ================================================================
-# ENDPOINTS (todos usan _submit_to_worker para Playwright)
+# ENDPOINTS
 # ================================================================
 @app.route('/')
 def index():
     return jsonify({
-        "status": "online", "version": "7.5", "mode": "checker-only",
+        "status": "online", "version": "7.6", "mode": "checker-only",
         "headless": HEADLESS,
         "session_active": _worker_state['page'] is not None,
         "session_account": _worker_state['account_email'],
@@ -1622,7 +1663,7 @@ def index():
 @app.route('/api/health', methods=['GET'])
 def health_check():
     return jsonify({
-        'status': 'online', 'version': '7.5', 'headless': HEADLESS,
+        'status': 'online', 'version': '7.6', 'headless': HEADLESS,
         'session_active': _worker_state['page'] is not None,
         'session_account': _worker_state['account_email'],
         'account_stats': account_store.stats(),
@@ -1630,9 +1671,10 @@ def health_check():
         'proxy_host': PROXY_HOST if PROXY_ENABLED else None,
         'timestamp': datetime.now().isoformat(),
     })
+
+
 @app.route('/api/proxy-test', methods=['GET'])
 def proxy_test_endpoint():
-    """Hace una request a httpbin.org/ip a través del proxy para ver la IP."""
     if not PROXY_ENABLED:
         return jsonify({'enabled': False, 'message': 'Proxy deshabilitado'})
     import requests as _requests
@@ -1651,6 +1693,7 @@ def proxy_test_endpoint():
         })
     except Exception as e:
         return jsonify({'enabled': True, 'error': str(e)}), 500
+
 
 @app.route('/api/session-status', methods=['GET'])
 def session_status_endpoint():
@@ -1671,6 +1714,25 @@ def end_session_endpoint():
         'success': True, 'session_active': False,
         'message': 'Sesión cerrada',
         'stats': account_store.stats(),
+    })
+
+
+@app.route('/api/cancel-current', methods=['POST'])
+def cancel_current_endpoint():
+    """
+    v7.6: cancelación forzada desde el front.
+    Cierra sesión activa (o intenta) y libera el worker.
+    """
+    logger.warning("🚫 cancel-current solicitado por el front")
+    try:
+        _submit_to_worker(_w_end_session, timeout=45)
+    except Exception as e:
+        logger.warning(f"cancel-current end-session: {e}")
+        # Si el worker no responde, forzar pkill de chromium
+        _kill_orphan_chromium(reason="cancel_current")
+    return jsonify({
+        'success': True,
+        'message': 'Cancel sent — sesión cerrada o en proceso de cierre',
     })
 
 
@@ -1808,12 +1870,33 @@ def check_card():
             'success': False, 'status': 'BUSY',
             'message': 'Ya hay verificación en progreso.',
         })
-        resp.headers['Retry-After'] = '10'
+        resp.headers['Retry-After'] = '60'  # 🔑 v7.6 (era 10)
         return resp, 429
 
     try:
         try:
-            wr = _submit_to_worker(_w_process_payment, cards_to_process, timeout=900)
+            # 🔑 v7.6: timeout 180s (era 900) → falla rápido si worker colgado
+            wr = _submit_to_worker(_w_process_payment, cards_to_process, timeout=180)
+        except TimeoutError as e:
+            logger.error(f"❌ Worker timeout en check-card: {e}")
+            # Forzar cierre del chromium huérfano para desbloquear el worker
+            _kill_orphan_chromium(reason="check_card_timeout")
+            # Resetear estado por si el worker quedó en un estado inconsistente
+            try:
+                _worker_state.update({
+                    'checker': None, 'playwright': None, 'browser': None,
+                    'context': None, 'page': None, 'account_email': None,
+                    'account_password': None, 'email_id': None,
+                    'mailtm_password': None,
+                    'created_at': None, 'last_used_at': None,
+                })
+            except Exception:
+                pass
+            return jsonify({
+                'success': False, 'status': 'WORKER_TIMEOUT',
+                'reason': 'worker_timeout',
+                'message': 'El worker tardó demasiado, reintenta en unos segundos',
+            }), 504
         except Exception as e:
             logger.error(f"❌ [check-card] worker error: {e}")
             return jsonify({
@@ -1898,9 +1981,11 @@ def check_card():
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 8080))
     logger.info("=" * 70)
-    logger.info("🔍 v7.5 — WORKER DEDICADO + DEAD mantiene modal + screenshot pre-close")
+    logger.info("🔍 v7.6 — WORKER + PROXY + FIX HANG (reload timeout, worker timeout 180s)")
     logger.info(f"   HEADLESS: {HEADLESS}")
     logger.info(f"   DEBUG_SCREENSHOTS: {ENABLE_DEBUG_SCREENSHOTS} → {DEBUG_SCREENSHOTS_DIR}")
+    logger.info(f"   MAX_CONSECUTIVE_TEMP_ERRORS: {MAX_CONSECUTIVE_TEMP_ERRORS}")
+    logger.info(f"   PROXY: {'✅ ' + PROXY_HOST + ':' + PROXY_PORT if PROXY_ENABLED else '❌'}")
     logger.info("=" * 70)
 
     try:
@@ -1913,5 +1998,5 @@ if __name__ == '__main__':
     _force_all_ready_on_boot()
     _ensure_worker()
     logger.info(f"📊 Stats: {account_store.stats()}")
-    logger.info(f"🚀 v7.5 puerto {port}")
+    logger.info(f"🚀 v7.6 puerto {port}")
     app.run(host='0.0.0.0', port=port, threaded=True)
