@@ -1,4 +1,4 @@
-# server.py — v6.5 (sesión persistente entre requests)
+# server.py — v6.7 (cuentas SIEMPRE ready, DEAD no cierra, status real)
 import os
 import re
 import time
@@ -27,8 +27,6 @@ OTP_WAIT = int(os.environ.get('OTP_WAIT', '120'))
 MAX_RETRIES_PER_CARD = int(os.environ.get('MAX_RETRIES_PER_CARD', '3'))
 MAX_ACCOUNT_RETRIES = int(os.environ.get('MAX_ACCOUNT_RETRIES', '3'))
 POST_OTP_REDIRECT_WAIT = int(os.environ.get('POST_OTP_REDIRECT_WAIT', '45'))
-STALE_TIMEOUT_MIN = int(os.environ.get('STALE_TIMEOUT_MIN', '2'))
-SESSION_MAX_IDLE_MIN = int(os.environ.get('SESSION_MAX_IDLE_MIN', '15'))
 
 BILLING_ADDRESS = "Av. Reforma 123"
 BILLING_CITY = "Ciudad de México"
@@ -69,7 +67,7 @@ _check_lock = threading.Lock()
 _session_lock = threading.Lock()
 
 # =====================================================================
-# 🆕 SESIÓN PERSISTENTE (compartida entre requests)
+# SESIÓN PERSISTENTE — SIN timeout, cuentas SIEMPRE ready
 # =====================================================================
 _active_session = {
     'checker': None,
@@ -84,9 +82,21 @@ _active_session = {
 
 
 def _session_close_locked():
-    """Cierra la sesión. Asume que _session_lock ya está tomado."""
+    """
+    Cierra la sesión y devuelve la cuenta a 'ready' (SIEMPRE).
+    Las cuentas NUNCA se marcan como 'used', 'expired', etc.
+    """
     if _active_session['page']:
-        logger.info(f"🔒 Cerrando sesión de {_active_session['account_email']}")
+        email = _active_session['account_email']
+        logger.info(f"🔒 Cerrando sesión de {email}")
+        # Cuenta vuelve a ready, siempre disponible para reusar
+        try:
+            if email:
+                account_store.mark_ready(email, "session_closed")
+                logger.info(f"🔓 {email} → ready (disponible para reusar)")
+        except Exception as e:
+            logger.warning(f"⚠️ No se pudo marcar ready: {e}")
+
     for key, closer in [
         ('page', lambda o: o.close()),
         ('context', lambda o: o.close()),
@@ -107,27 +117,17 @@ def _session_close_locked():
 
 
 def _session_close():
-    """Cierra la sesión. Thread-safe."""
     with _session_lock:
         _session_close_locked()
 
 
-def _session_check_alive():
-    """
-    Verifica si la sesión activa sigue viva y dentro del timeout.
-    Debe llamarse SIN el lock (adquiere y libera internamente).
-    """
+def _session_alive():
+    """Verifica que la página responde. SIN timeout de inactividad."""
     with _session_lock:
         if not _active_session['page']:
             return False
         try:
-            # Test rápido de vida (lanza excepción si el browser murió)
             _ = _active_session['page'].url
-            idle = (datetime.now() - _active_session['last_used_at']).total_seconds() / 60
-            if idle > SESSION_MAX_IDLE_MIN:
-                logger.warning(f"⚠️ Sesión expiró por inactividad ({idle:.1f} min)")
-                _session_close_locked()
-                return False
             return True
         except Exception as e:
             logger.warning(f"⚠️ Sesión muerta: {e}")
@@ -136,7 +136,7 @@ def _session_check_alive():
 
 
 # =====================================================================
-# CHECKER (sin cambios en lógica, solo reusable entre requests)
+# CHECKER
 # =====================================================================
 class RokuPaymentChecker:
     PAUSE = 2.5
@@ -217,9 +217,7 @@ class RokuPaymentChecker:
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
         ])
 
     def _random_viewport(self):
@@ -229,8 +227,6 @@ class RokuPaymentChecker:
             {'width': 1536, 'height': 864},
             {'width': 1440, 'height': 900},
             {'width': 1600, 'height': 900},
-            {'width': 1680, 'height': 1050},
-            {'width': 1280, 'height': 720},
         ])
 
     def _launch_browser(self, playwright):
@@ -248,11 +244,8 @@ class RokuPaymentChecker:
                 '--disable-gpu', '--disable-software-rasterizer',
                 '--disable-application-cache',
                 '--disable-offline-load-stale-cache',
-                '--disable-background-networking',
                 '--disk-cache-size=1', '--media-cache-size=1',
                 '--disable-session-crashed-bubble',
-                '--disable-component-update',
-                '--disable-default-apps',
                 '--disable-sync', '--no-pings',
             ]
         )
@@ -1170,13 +1163,9 @@ class RokuPaymentChecker:
         )
 
     # ==================================================================
-    # PAYMENT FLOW (sin cerrar sesión — la maneja el endpoint)
+    # PAYMENT FLOW
     # ==================================================================
-    def _process_payment(self, page, cards, has_live_prior=False):
-        """
-        Procesa tarjetas en una sesión existente.
-        NO cierra la sesión. El caller decide cuándo hacerlo.
-        """
+    def _process_payment(self, page, cards):
         PP = self.PAYMENT_PAUSE
         logger.info(f"💰 Iniciando pago ({len(cards)} tarjetas)...")
         logger.info(f"   📍 URL actual: {page.url}")
@@ -1193,7 +1182,7 @@ class RokuPaymentChecker:
 
         self._human_delay(PP, PP * 1.2)
 
-        has_live = has_live_prior
+        has_live = False
         last_exp = None
         results = []
 
@@ -1269,7 +1258,7 @@ class RokuPaymentChecker:
                         self._close_modal_x(page)
                         self._human_delay(1.5, 2.5)
                         break
-                    else:  # UNKNOWN
+                    else:
                         self._close_modal_x(page)
                         break
 
@@ -1300,7 +1289,7 @@ class RokuPaymentChecker:
 
 
 # =====================================================================
-# HELPER: crear nueva sesión con login
+# HELPER: crear nueva sesión (con login)
 # =====================================================================
 def _create_new_session():
     """Crea sesión nueva. Retorna (account_email, page) o (None, None)."""
@@ -1356,23 +1345,9 @@ def _create_new_session():
             )
 
             if not login_ok:
-                try:
-                    content = page.content().lower()
-                    dead_markers = [
-                        'password is incorrect', 'contraseña incorrecta',
-                        'invalid password', 'account not found', 'cuenta no encontrada',
-                        'account is disabled', 'cuenta deshabilitada',
-                    ]
-                    is_really_dead = any(m in content for m in dead_markers)
-                except Exception:
-                    is_really_dead = False
-
-                if is_really_dead:
-                    logger.warning("   ❌ Cuenta inválida → expired")
-                    account_store.mark_expired(email, "account_invalid_in_roku")
-                else:
-                    logger.warning("   ⚠️ Login no completado → ready")
-                    account_store.mark_ready(email, "login_retry_needed")
+                # 🚫 NUNCA marcar expired — solo ready y probar siguiente
+                logger.warning("   ⚠️ Login no completado → ready y probar siguiente")
+                account_store.mark_ready(email, "login_failed_retry_available")
 
                 checker._cleanup(page, context, browser, playwright)
                 continue
@@ -1398,6 +1373,11 @@ def _create_new_session():
                 checker._cleanup(page, context, browser, playwright)
             except Exception:
                 pass
+            # Marcar ready para no perder la cuenta
+            try:
+                account_store.mark_ready(email, f"create_session_error: {str(e)[:60]}")
+            except Exception:
+                pass
             continue
 
     return None, None
@@ -1409,13 +1389,13 @@ def _create_new_session():
 @app.route('/')
 def index():
     return jsonify({
-        "status": "online", "version": "6.5", "mode": "checker-only",
+        "status": "online", "version": "6.7", "mode": "checker-only",
         "engine": "chromium", "provider": "mail.tm",
         "headless": HEADLESS,
         "session_active": _active_session['page'] is not None,
         "session_account": _active_session['account_email'],
-        "session_max_idle_min": SESSION_MAX_IDLE_MIN,
         "account_stats": account_store.stats(),
+        "note": "Cuentas NUNCA se marcan como used/expired. Solo ready.",
         "endpoints": {
             "check_card": "POST /api/check-card",
             "end_session": "POST /api/end-session",
@@ -1424,9 +1404,8 @@ def index():
             "accounts_import": "POST /api/accounts/import",
             "accounts_export": "GET /api/accounts/export",
             "accounts_reset_in_use": "POST /api/accounts/reset-in-use",
-            "accounts_reset_expired": "POST /api/accounts/reset-expired",
-            "accounts_recover_stale": "POST /api/accounts/recover-stale {minutes}",
-            "accounts_force_ready": "POST /api/accounts/force-ready {email}",
+            "accounts_recover_stale": "POST /api/accounts/recover-stale",
+            "accounts_force_ready": "POST /api/accounts/force-ready",
             "health": "GET /api/health",
         },
     })
@@ -1435,7 +1414,7 @@ def index():
 @app.route('/api/health', methods=['GET'])
 def health_check():
     return jsonify({
-        'status': 'online', 'version': '6.5', 'headless': HEADLESS,
+        'status': 'online', 'version': '6.7', 'headless': HEADLESS,
         'session_active': _active_session['page'] is not None,
         'session_account': _active_session['account_email'],
         'account_stats': account_store.stats(),
@@ -1450,26 +1429,19 @@ def session_status_endpoint():
         'account': _active_session['account_email'],
         'created_at': _active_session['created_at'].isoformat() if _active_session['created_at'] else None,
         'last_used_at': _active_session['last_used_at'].isoformat() if _active_session['last_used_at'] else None,
-        'idle_minutes': (
-            (datetime.now() - _active_session['last_used_at']).total_seconds() / 60
-            if _active_session['last_used_at'] else None
-        ),
-        'max_idle_minutes': SESSION_MAX_IDLE_MIN,
     })
 
 
 @app.route('/api/end-session', methods=['POST'])
 def end_session_endpoint():
-    """Cierra sesión manualmente. Devuelve la cuenta a 'ready' si no se determinó nada."""
-    with _session_lock:
-        account_email = _active_session['account_email']
-    if account_email:
-        acc = account_store.get_account(account_email)
-        if acc and acc.get('status') == 'in_use':
-            account_store.mark_ready(account_email, "manual_end_session")
-            logger.info(f"🔓 {account_email} liberada (sesión cerrada manualmente)")
+    """Cierra sesión y devuelve la cuenta a ready."""
     _session_close()
-    return jsonify({'success': True, 'session_active': False})
+    return jsonify({
+        'success': True,
+        'session_active': False,
+        'message': 'Sesión cerrada, cuenta ready para reusar',
+        'stats': account_store.stats(),
+    })
 
 
 @app.route('/api/status', methods=['GET'])
@@ -1517,16 +1489,10 @@ def reset_in_use_endpoint():
     return jsonify({'success': True, 'reset': n})
 
 
-@app.route('/api/accounts/reset-expired', methods=['POST'])
-def reset_expired_endpoint():
-    n = account_store.reset_expired()
-    return jsonify({'success': True, 'reset': n})
-
-
 @app.route('/api/accounts/recover-stale', methods=['POST'])
 def recover_stale_endpoint():
     data = request.json or {}
-    minutes = int(data.get('minutes', STALE_TIMEOUT_MIN))
+    minutes = int(data.get('minutes', 0))
     n = account_store.recover_stale_in_use(minutes=minutes)
     logger.info(f"🔄 recover-stale({minutes}min) → {n}")
     return jsonify({'success': True, 'recovered': n, 'stats': account_store.stats()})
@@ -1544,7 +1510,7 @@ def force_ready_endpoint():
 
 
 # ================================================================
-# ENDPOINT PRINCIPAL — sesión persistente
+# ENDPOINT PRINCIPAL
 # ================================================================
 @app.route('/api/check-card', methods=['POST'])
 def check_card():
@@ -1554,30 +1520,24 @@ def check_card():
     amount = data.get('amount', '50')
     force_end = bool(data.get('end_session', False))
 
-    # Determinar tarjetas a procesar
+    # Determinar tarjetas
     if isinstance(cards_body, list) and cards_body:
         cards_to_process = [str(c).strip() for c in cards_body if c]
     elif card and '|' in card:
         cards_to_process = [card]
     elif cards_body == [] or (not card and not cards_body):
-        # 🔥 Batch vacío o sin card = fin de sesión
         cards_to_process = []
     else:
         cards_to_process = list(CARD_INPUTS)
 
-    # 🔥 Fin de sesión explícito
+    # Cierre explícito
     if force_end or not cards_to_process:
         logger.info("🔒 Cerrando sesión por fin de batch")
-        with _session_lock:
-            account_email = _active_session['account_email']
-        if account_email:
-            acc = account_store.get_account(account_email)
-            if acc and acc.get('status') == 'in_use':
-                account_store.mark_ready(account_email, "end_batch")
         _session_close()
         return jsonify({
             'success': True,
-            'message': 'Sesión cerrada',
+            'status': 'SESSION_CLOSED',
+            'message': 'Sesión cerrada, cuenta ready para reusar',
             'session_active': False,
             'card_results': [],
         })
@@ -1593,31 +1553,29 @@ def check_card():
         return resp, 429
 
     try:
-        account_store.recover_stale_in_use(minutes=STALE_TIMEOUT_MIN)
+        # Verificar sesión
+        if not _session_alive():
+            if _active_session['page'] or _active_session['account_email']:
+                logger.warning("⚠️ Sesión muerta → limpiando")
+                _session_close()
 
-        # 🔥 Verificar si sesión activa
-        session_alive = _session_check_alive()
-
-        if not session_alive:
-            # No hay sesión → crear nueva (con login)
-            logger.info("🆕 No hay sesión activa → creando nueva")
+            logger.info("🆕 Creando nueva sesión")
             account_email, page = _create_new_session()
             if not page:
                 resp = jsonify({
                     'success': False, 'status': 'NO_ACCOUNTS',
                     'message': 'No hay cuentas ready. Importa o resetea.',
+                    'stats': account_store.stats(),
                     'response': {},
                 })
-                resp.headers['Retry-After'] = '30'
+                resp.headers['Retry-After'] = '60'
                 return resp, 409
         else:
-            logger.info(
-                f"♻️ Reusando sesión activa ({_active_session['account_email']})"
-            )
+            logger.info(f"♻️ Reusando sesión activa ({_active_session['account_email']})")
             account_email = _active_session['account_email']
             page = _active_session['page']
 
-        # 🔥 Procesar tarjetas en la sesión
+        # Procesar tarjetas
         with _session_lock:
             checker = _active_session['checker']
             _active_session['last_used_at'] = datetime.now()
@@ -1630,36 +1588,47 @@ def check_card():
             card_results = checker._process_payment(page, cards_to_process)
         except Exception as e:
             logger.error(f"❌ Error en payment: {e}")
-            account_store.mark_ready(account_email, f"exception: {str(e)[:80]}")
-            _session_close()
+            # NO cerrar sesión — el error puede ser de 1 tarjeta
             return jsonify({
-                'success': False, 'status': 'ERROR',
-                'message': f'Excepción: {str(e)[:200]}',
+                'success': False,
+                'status': 'ERROR',
+                'reason': f'exception: {str(e)[:100]}',
+                'message': f'Excepción procesando tarjeta',
                 'response': {},
             }), 500
 
-        # 🔥 Actualizar last_used_at
+        # Actualizar last_used_at
         with _session_lock:
             _active_session['last_used_at'] = datetime.now()
 
-        # 🔥 Detectar si ya hay resultado determinado → cerrar sesión
-        any_determined = any(r['status'] in ('LIVE', 'DEAD') for r in card_results)
-        if any_determined:
-            logger.info("✅ Resultado determinado → cerrando sesión")
-            account_store.mark_used(
-                account_email, success=True, notes=f"cards={len(card_results)}"
-            )
-            _session_close()
+        # ⚠️ NUNCA cerrar sesión automáticamente por LIVE/DEAD/ERROR/UNKNOWN.
+        #    La sesión sigue viva hasta /api/end-session o si el browser muere.
+
+        # Determinar status de respuesta (lo que el frontend espera)
+        if len(card_results) == 1:
+            resp_status = card_results[0]['status']
+            resp_reason = card_results[0]['reason']
+        elif card_results:
+            # Buscar primer determinado
+            determined = [r for r in card_results if r['status'] in ('LIVE', 'DEAD', '3DS')]
+            if determined:
+                resp_status = determined[0]['status']
+                resp_reason = determined[0]['reason']
+            else:
+                resp_status = card_results[0]['status']
+                resp_reason = card_results[0]['reason']
         else:
-            logger.info("⏸️ Todo ERROR_TEMP/UNKNOWN → sesión sigue viva para siguiente tarjeta")
+            resp_status = 'ERROR'
+            resp_reason = 'no_results'
 
         return jsonify({
-            'success': any_determined,
-            'status': 'SUCCESS' if any_determined else 'PENDING',
-            'message': f'Sesión {account_email} procesó {len(card_results)} tarjeta(s)',
+            'success': resp_status in ('LIVE', 'DEAD', '3DS'),
+            'status': resp_status,
+            'reason': resp_reason,
+            'message': f'{len(card_results)} tarjeta(s) procesada(s) en {account_email}',
             'email': account_email,
             'card_results': card_results,
-            'session_active': _active_session['page'] is not None,
+            'session_active': _session_alive(),
             'session_account': _active_session['account_email'],
             'response': {
                 'screenshot': checker._last_result_screenshot,
@@ -1670,12 +1639,10 @@ def check_card():
 
     except Exception as e:
         logger.error(f"❌ [check-card] {e}")
-        try:
-            _session_close()
-        except Exception:
-            pass
+        # NO cerrar sesión por excepción genérica
         return jsonify({
             'success': False, 'status': 'ERROR',
+            'reason': f'exception: {str(e)[:100]}',
             'message': f'Excepción: {str(e)[:200]}', 'response': {},
         }), 500
 
@@ -1690,11 +1657,10 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 8080))
 
     logger.info("=" * 70)
-    logger.info("🔍 DIAGNÓSTICO v6.5")
+    logger.info("🔍 DIAGNÓSTICO v6.7")
     logger.info(f"   HEADLESS raw: '{os.environ.get('HEADLESS', '<NO DEFINIDO>')}'")
     logger.info(f"   DISPLAY raw:  '{os.environ.get('DISPLAY', '<NO DEFINIDO>')}'")
     logger.info(f"   HEADLESS parsed: {HEADLESS}")
-    logger.info(f"   SESSION_MAX_IDLE_MIN: {SESSION_MAX_IDLE_MIN}")
 
     if not HEADLESS:
         try:
@@ -1710,15 +1676,17 @@ if __name__ == '__main__':
 
     logger.info("=" * 70)
 
+    # 🔥 SOLO al arrancar: recuperar cualquier cuenta atascada de pod anterior
     try:
-        recovered = account_store.recover_stale_in_use(minutes=STALE_TIMEOUT_MIN)
+        recovered = account_store.recover_stale_in_use(minutes=0)
         if recovered:
-            logger.warning(f"🔄 Recuperadas {recovered} cuentas al arrancar")
+            logger.warning(f"🔄 Liberadas {recovered} cuentas in_use al arrancar")
     except Exception as e:
         logger.warning(f"⚠️ {e}")
 
     logger.info(f"📦 Store: {os.path.abspath(account_store.STORE_FILE)}")
     logger.info(f"📊 Stats: {account_store.stats()}")
-    logger.info(f"🚀 v6.5 puerto {port} | Headless: {HEADLESS}")
-    logger.info(f"♻️ Sesión persistente entre requests (idle max {SESSION_MAX_IDLE_MIN}min)")
+    logger.info(f"🚀 v6.7 puerto {port} | Headless: {HEADLESS}")
+    logger.info(f"♻️ Cuentas SIEMPRE ready (nunca used/expired)")
+    logger.info(f"♻️ Sesión persiste entre requests hasta /api/end-session")
     app.run(host='0.0.0.0', port=port)
