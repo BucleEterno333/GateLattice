@@ -1,4 +1,4 @@
-# server.py — v6.7 (cuentas SIEMPRE ready, DEAD no cierra, status real)
+# server.py — v6.8 (cuentas SIEMPRE ready, force-ready al boot, diagnósticos, warm-session)
 import os
 import re
 import time
@@ -89,7 +89,6 @@ def _session_close_locked():
     if _active_session['page']:
         email = _active_session['account_email']
         logger.info(f"🔒 Cerrando sesión de {email}")
-        # Cuenta vuelve a ready, siempre disponible para reusar
         try:
             if email:
                 account_store.mark_ready(email, "session_closed")
@@ -133,6 +132,41 @@ def _session_alive():
             logger.warning(f"⚠️ Sesión muerta: {e}")
             _session_close_locked()
             return False
+
+
+# =====================================================================
+# 🆕 v6.8 — FORCE-READY AL ARRANQUE
+# =====================================================================
+def _force_all_ready_on_boot():
+    """
+    Fuerza TODAS las cuentas a 'ready' al arrancar, sin importar su status previo.
+    Recupera used/expired/dead/error además de in_use.
+    Necesario cuando el volume trae un accounts.json de una versión vieja.
+    """
+    try:
+        stats_before = account_store.stats()
+        logger.warning(f"📊 Stats ANTES de force-ready: {stats_before}")
+
+        all_accs = account_store.list_accounts()
+        logger.warning(f"📂 Cuentas encontradas en store: {len(all_accs)}")
+
+        forced = 0
+        for acc in all_accs:
+            email = acc.get('email')
+            status = acc.get('status', 'unknown')
+            logger.warning(f"   • {email} → status='{status}'")
+            if email and status != 'ready':
+                if account_store.force_ready(email):
+                    forced += 1
+                    logger.warning(f"   🔧 {email} ({status}) → ready")
+
+        stats_after = account_store.stats()
+        logger.warning(f"📊 Stats DESPUÉS de force-ready: {stats_after}")
+        logger.warning(f"🔧 Total forzadas a ready: {forced}")
+        return forced
+    except Exception as e:
+        logger.error(f"❌ _force_all_ready_on_boot falló: {e}")
+        return 0
 
 
 # =====================================================================
@@ -1297,6 +1331,11 @@ def _create_new_session():
     for attempt in range(1, MAX_ACCOUNT_RETRIES + 1):
         account = account_store.get_next_ready(exclude_emails=tried)
         if not account:
+            # 🆕 v6.8: logging de diagnóstico cuando no hay cuenta
+            logger.error(
+                f"❌ get_next_ready devolvió None "
+                f"(tried={tried}). Stats actuales: {account_store.stats()}"
+            )
             return None, None
 
         email = account['email']
@@ -1389,15 +1428,16 @@ def _create_new_session():
 @app.route('/')
 def index():
     return jsonify({
-        "status": "online", "version": "6.7", "mode": "checker-only",
+        "status": "online", "version": "6.8", "mode": "checker-only",
         "engine": "chromium", "provider": "mail.tm",
         "headless": HEADLESS,
         "session_active": _active_session['page'] is not None,
         "session_account": _active_session['account_email'],
         "account_stats": account_store.stats(),
-        "note": "Cuentas NUNCA se marcan como used/expired. Solo ready.",
+        "note": "Cuentas NUNCA se marcan como used/expired. Force-ready al boot.",
         "endpoints": {
             "check_card": "POST /api/check-card",
+            "warm_session": "POST /api/warm-session",
             "end_session": "POST /api/end-session",
             "session_status": "GET /api/session-status",
             "accounts_list": "GET /api/accounts",
@@ -1406,6 +1446,8 @@ def index():
             "accounts_reset_in_use": "POST /api/accounts/reset-in-use",
             "accounts_recover_stale": "POST /api/accounts/recover-stale",
             "accounts_force_ready": "POST /api/accounts/force-ready",
+            "accounts_diagnose": "GET /api/accounts/diagnose",
+            "accounts_nuke_ready": "POST /api/accounts/nuke-ready",
             "health": "GET /api/health",
         },
     })
@@ -1414,7 +1456,7 @@ def index():
 @app.route('/api/health', methods=['GET'])
 def health_check():
     return jsonify({
-        'status': 'online', 'version': '6.7', 'headless': HEADLESS,
+        'status': 'online', 'version': '6.8', 'headless': HEADLESS,
         'session_active': _active_session['page'] is not None,
         'session_account': _active_session['account_email'],
         'account_stats': account_store.stats(),
@@ -1509,6 +1551,83 @@ def force_ready_endpoint():
     return jsonify({'success': ok, 'stats': account_store.stats()})
 
 
+# 🆕 v6.8 — diagnóstico y emergencia
+@app.route('/api/accounts/diagnose', methods=['GET'])
+def diagnose_accounts_endpoint():
+    """Muestra exactamente qué hay en el store y por qué get_next_ready falla."""
+    try:
+        all_accs = account_store.list_accounts()
+        by_status = {}
+        for a in all_accs:
+            s = a.get('status', 'unknown')
+            by_status[s] = by_status.get(s, 0) + 1
+        next_ready = account_store.get_next_ready(exclude_emails=[])
+        return jsonify({
+            'stats': account_store.stats(),
+            'store_file': os.path.abspath(account_store.STORE_FILE),
+            'total_accounts': len(all_accs),
+            'by_status': by_status,
+            'next_ready': next_ready,
+            'accounts_preview': [
+                {'email': a.get('email'), 'status': a.get('status')}
+                for a in all_accs[:20]
+            ],
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/accounts/nuke-ready', methods=['POST'])
+def nuke_ready_endpoint():
+    """EMERGENCIA: fuerza TODAS las cuentas a ready sin reiniciar el pod."""
+    try:
+        all_accs = account_store.list_accounts()
+        forced = 0
+        for acc in all_accs:
+            email = acc.get('email')
+            if email and acc.get('status') != 'ready':
+                if account_store.force_ready(email):
+                    forced += 1
+        logger.warning(f"☢️ nuke-ready: {forced} cuentas forzadas a ready")
+        return jsonify({
+            'success': True,
+            'forced': forced,
+            'stats': account_store.stats(),
+        })
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+# 🆕 v6.8 — solo login (validar que la cuenta NO está bloqueada)
+@app.route('/api/warm-session', methods=['POST'])
+def warm_session_endpoint():
+    """
+    Solo verifica que haya sesión activa (hace login si hace falta).
+    NO procesa tarjetas. Útil para validar que la cuenta NO está bloqueada.
+    """
+    if not _check_lock.acquire(blocking=False):
+        return jsonify({'success': False, 'status': 'BUSY'}), 429
+    try:
+        if _session_alive():
+            return jsonify({
+                'success': True, 'status': 'ALREADY_ACTIVE',
+                'session_account': _active_session['account_email'],
+            })
+        email, page = _create_new_session()
+        if not page:
+            return jsonify({
+                'success': False, 'status': 'NO_ACCOUNTS',
+                'stats': account_store.stats(),
+            }), 503
+        return jsonify({
+            'success': True, 'status': 'SESSION_READY',
+            'email': email,
+            'url': page.url,
+        })
+    finally:
+        _check_lock.release()
+
+
 # ================================================================
 # ENDPOINT PRINCIPAL
 # ================================================================
@@ -1562,14 +1681,23 @@ def check_card():
             logger.info("🆕 Creando nueva sesión")
             account_email, page = _create_new_session()
             if not page:
+                # 🆕 v6.8: 503 + diagnóstico + Retry-After más largo
+                stats = account_store.stats()
+                logger.error(
+                    f"❌ NO_ACCOUNTS. Stats={stats}. "
+                    f"Diagnóstico: GET /api/accounts/diagnose"
+                )
                 resp = jsonify({
                     'success': False, 'status': 'NO_ACCOUNTS',
-                    'message': 'No hay cuentas ready. Importa o resetea.',
-                    'stats': account_store.stats(),
+                    'message': (
+                        'No hay cuentas ready. '
+                        'Haz POST /api/accounts/nuke-ready o /api/accounts/diagnose.'
+                    ),
+                    'stats': stats,
                     'response': {},
                 })
-                resp.headers['Retry-After'] = '60'
-                return resp, 409
+                resp.headers['Retry-After'] = '120'
+                return resp, 503
         else:
             logger.info(f"♻️ Reusando sesión activa ({_active_session['account_email']})")
             account_email = _active_session['account_email']
@@ -1588,7 +1716,6 @@ def check_card():
             card_results = checker._process_payment(page, cards_to_process)
         except Exception as e:
             logger.error(f"❌ Error en payment: {e}")
-            # NO cerrar sesión — el error puede ser de 1 tarjeta
             return jsonify({
                 'success': False,
                 'status': 'ERROR',
@@ -1604,12 +1731,10 @@ def check_card():
         # ⚠️ NUNCA cerrar sesión automáticamente por LIVE/DEAD/ERROR/UNKNOWN.
         #    La sesión sigue viva hasta /api/end-session o si el browser muere.
 
-        # Determinar status de respuesta (lo que el frontend espera)
         if len(card_results) == 1:
             resp_status = card_results[0]['status']
             resp_reason = card_results[0]['reason']
         elif card_results:
-            # Buscar primer determinado
             determined = [r for r in card_results if r['status'] in ('LIVE', 'DEAD', '3DS')]
             if determined:
                 resp_status = determined[0]['status']
@@ -1639,7 +1764,6 @@ def check_card():
 
     except Exception as e:
         logger.error(f"❌ [check-card] {e}")
-        # NO cerrar sesión por excepción genérica
         return jsonify({
             'success': False, 'status': 'ERROR',
             'reason': f'exception: {str(e)[:100]}',
@@ -1657,7 +1781,7 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 8080))
 
     logger.info("=" * 70)
-    logger.info("🔍 DIAGNÓSTICO v6.7")
+    logger.info("🔍 DIAGNÓSTICO v6.8")
     logger.info(f"   HEADLESS raw: '{os.environ.get('HEADLESS', '<NO DEFINIDO>')}'")
     logger.info(f"   DISPLAY raw:  '{os.environ.get('DISPLAY', '<NO DEFINIDO>')}'")
     logger.info(f"   HEADLESS parsed: {HEADLESS}")
@@ -1676,7 +1800,7 @@ if __name__ == '__main__':
 
     logger.info("=" * 70)
 
-    # 🔥 SOLO al arrancar: recuperar cualquier cuenta atascada de pod anterior
+    # 🔥 Al arrancar: recuperar in_use (por si quedó un pod anterior)
     try:
         recovered = account_store.recover_stale_in_use(minutes=0)
         if recovered:
@@ -1684,9 +1808,12 @@ if __name__ == '__main__':
     except Exception as e:
         logger.warning(f"⚠️ {e}")
 
+    # 🆕 v6.8: forzar TODAS a ready (used/expired/dead/error → ready)
+    _force_all_ready_on_boot()
+
     logger.info(f"📦 Store: {os.path.abspath(account_store.STORE_FILE)}")
     logger.info(f"📊 Stats: {account_store.stats()}")
-    logger.info(f"🚀 v6.7 puerto {port} | Headless: {HEADLESS}")
-    logger.info(f"♻️ Cuentas SIEMPRE ready (nunca used/expired)")
+    logger.info(f"🚀 v6.8 puerto {port} | Headless: {HEADLESS}")
+    logger.info(f"♻️ Cuentas SIEMPRE ready (force-ready al boot)")
     logger.info(f"♻️ Sesión persiste entre requests hasta /api/end-session")
     app.run(host='0.0.0.0', port=port)
