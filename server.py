@@ -1,15 +1,15 @@
-# server.py — v7.6
+# server.py — v7.7
 #  · Worker dedicado Playwright (fix thread-safety → modal persiste entre requests)
 #  · DEAD → NO cierra modal; siguiente tarjeta solo replace 16 dígitos + fecha + Guardar
 #  · LIVE → cierra modal (se reabre para la siguiente)
 #  · Screenshot SIEMPRE, capturado ANTES de cerrar Playwright
-#  · Login fill con wait_for (input#email/input#password)
-#  · Sin cooldown de cuentas
-#  · 🔌 Proxy Smartproxy con rotación de IP por sesión
-#  · 🛡️ v7.6: reload timeout → abortar (no colgar el worker)
-#  · 🛡️ v7.6: _w_close_session con timeouts + pkill fallback
-#  · 🛡️ v7.6: worker timeout 180s (era 900), Retry-After 60 (era 10)
-#  · 🛡️ v7.6: /api/cancel-current para cancelación real desde el front
+#  · Proxy Smartproxy con rotación de IP por sesión
+#  · v7.6: reload timeout → abortar (no colgar el worker)
+#  · v7.6: _w_close_session con timeouts + pkill fallback
+#  · v7.6: worker timeout 180s, Retry-After 60, /api/cancel-current
+#  · v7.7: submit con 3 estrategias + screenshot post-submit + detección de bloqueos
+#  · v7.7: _wait_login_outcome con logs progreso + fail-fast 45s
+#  · v7.7: _detect_otp_prompt optimizado (inputs primero)
 import os
 import re
 import time
@@ -47,7 +47,6 @@ MAX_CONSECUTIVE_TEMP_ERRORS = int(os.environ.get('MAX_CONSECUTIVE_TEMP_ERRORS', 
 DEBUG_SCREENSHOTS_DIR = os.environ.get('DEBUG_SCREENSHOTS_DIR', './debug_screenshots')
 ENABLE_DEBUG_SCREENSHOTS = os.environ.get('ENABLE_DEBUG_SCREENSHOTS', 'true').lower() == 'true'
 
-
 # ═══════════════════════════════════════════════════════════════════
 # 🔌 PROXY CONFIG (Smartproxy u otro HTTP rotativo con auth)
 # ═══════════════════════════════════════════════════════════════════
@@ -57,21 +56,25 @@ PROXY_PORT = os.environ.get('PROXY_PORT', '')
 PROXY_USER = os.environ.get('PROXY_USER', '')
 PROXY_PASS = os.environ.get('PROXY_PASS', '')
 PROXY_ROTATE_SESSION = os.environ.get('PROXY_ROTATE_SESSION', 'true').lower() == 'true'
+PROXY_SESSION_LIFE_MIN = int(os.environ.get('PROXY_SESSION_LIFE_MIN', '30'))
 
 
 def _build_proxy_config():
     """
     Genera config de proxy para Playwright.
     Con PROXY_ROTATE_SESSION=true, agrega _session-{random} al username
-    para forzar IP nueva en cada llamada (cada nueva sesión = nueva IP).
-    Retorna None si el proxy está deshabilitado o mal configurado.
+    para forzar IP nueva en cada sesión. Con _life-{min} mantiene IP
+    más tiempo (evita sessionTimeout de Roku).
     """
     if not PROXY_ENABLED or not PROXY_HOST or not PROXY_PORT:
         return None
     username = PROXY_USER
     if PROXY_ROTATE_SESSION and username:
         if '_session-' not in username:
-            username = f"{username}_session-{secrets.token_hex(6)}"
+            session_id = secrets.token_hex(6)
+            username = f"{username}_session-{session_id}"
+            if PROXY_SESSION_LIFE_MIN > 0 and '_life-' not in username:
+                username = f"{username}_life-{PROXY_SESSION_LIFE_MIN}"
     return {
         'server': f'http://{PROXY_HOST}:{PROXY_PORT}',
         'username': username,
@@ -139,9 +142,7 @@ def _force_all_ready_on_boot():
 
 
 # ═══════════════════════════════════════════════════════════════════
-# WORKER DEDICADO — TODO Playwright corre en este thread
-# (Playwright sync API NO es thread-safe; Flask threaded=True rompe
-#  la sesión entre requests. Un solo worker lo arregla.)
+# WORKER DEDICADO
 # ═══════════════════════════════════════════════════════════════════
 
 _worker_queue = queue.Queue()
@@ -212,10 +213,7 @@ def _submit_to_worker(func, *args, timeout=900, **kwargs):
 
 
 def _kill_orphan_chromium(reason=""):
-    """
-    v7.6: si browser.close() falla o el worker está colgado,
-    matar procesos chromium huérfanos de Playwright.
-    """
+    """v7.6: matar procesos chromium huérfanos si browser.close() falló."""
     try:
         r = subprocess.run(
             ['pkill', '-9', '-f', 'chrom.*--disable-blink-features=AutomationControlled'],
@@ -263,7 +261,7 @@ def _w_create_session():
                 context_kwargs['proxy'] = proxy_config
                 logger.info(
                     f"🔌 Proxy activo → {proxy_config['server']} | "
-                    f"user={proxy_config['username'][:60]}"
+                    f"user={proxy_config['username'][:80]}"
                 )
             else:
                 logger.info("🔌 Proxy DESHABILITADO (conexión directa)")
@@ -307,10 +305,7 @@ def _w_create_session():
 
 
 def _w_close_session(reason="session_closed"):
-    """
-    v7.6: cada close() con timeout de thread. Si browser no cierra,
-    forzamos pkill de chromium huérfano.
-    """
+    """v7.6: cada close() con timeout de thread. Si browser no cierra → pkill."""
     if _worker_state['page']:
         email = _worker_state['account_email']
         logger.info(f"🔒 Cerrando sesión de {email} (reason={reason})")
@@ -429,7 +424,6 @@ def _w_process_payment(cards):
             'screenshot_card': checker._last_result_card,
         }
 
-    # screenshot SIEMPRE, ANTES de cualquier cierre
     try:
         checker._ensure_screenshot(page, close_reason or "batch_end")
     except Exception:
@@ -481,7 +475,7 @@ def _w_end_session():
 
 
 # =====================================================================
-# CHECKER — v7.6
+# CHECKER — v7.7
 # =====================================================================
 class RokuPaymentChecker:
     PAYMENT_PAUSE = 0.8
@@ -1086,6 +1080,7 @@ class RokuPaymentChecker:
         except Exception as e:
             logger.warning(f"   ⚠️ Reload falló: {e}")
 
+        # v7.6: si reload falla, la página está MUERTA → abortar
         if not reload_ok:
             logger.error("   ❌ Reload timeout → página muerta, abortando")
             return False
@@ -1229,21 +1224,39 @@ class RokuPaymentChecker:
 
     # ── LOGIN ────────────────────────────────────────────────
     def _detect_otp_prompt(self, page):
-        for kw in ['verification code', 'código de verificación',
-                   'codigo de verificacion', 'enter the code', 'ingresa el código',
-                   'código enviado', 'verifica tu identidad', "verify it's you"]:
-            try:
-                loc = page.get_by_text(re.compile(kw, re.IGNORECASE))
-                if loc.count() > 0 and loc.first.is_visible(timeout=100):
-                    return True
-            except Exception:
-                pass
-        for sel in ['input[autocomplete="one-time-code"]',
-                    'input[name*="code" i]', 'input[id*="code" i]',
-                    'input[name="otp"]', 'input[inputmode="numeric"]']:
+        """
+        v7.7: selectores OTP optimizados. Inputs primero (rápidos),
+        texto después (lentos). Log de qué detalle matcheó.
+        """
+        for sel in [
+            'input[autocomplete="one-time-code"]',
+            'input[name*="code" i]',
+            'input[id*="code" i]',
+            'input[name="otp"]',
+            'input[inputmode="numeric"]',
+            'input[type="tel"][maxlength="6"]',
+            'input[type="tel"][maxlength="4"]',
+            'input[data-cy*="code" i]',
+            'input[data-cy*="otp" i]',
+        ]:
             try:
                 loc = page.locator(sel).first
                 if loc.count() > 0 and loc.is_visible():
+                    logger.info(f"   🔍 OTP input visible: {sel}")
+                    return True
+            except Exception:
+                pass
+        for kw in ['verification code', 'código de verificación',
+                   'codigo de verificacion', 'enter the code',
+                   'ingresa el código', 'código enviado',
+                   'verifica tu identidad', "verify it's you",
+                   'revisa tu correo', 'check your email',
+                   'te enviamos un código', "we sent you a code",
+                   "we've sent"]:
+            try:
+                loc = page.get_by_text(re.compile(kw, re.IGNORECASE)).first
+                if loc.count() > 0 and loc.is_visible():
+                    logger.info(f"   🔍 OTP texto visible: '{kw}'")
                     return True
             except Exception:
                 pass
@@ -1261,7 +1274,9 @@ class RokuPaymentChecker:
     def _fill_otp(self, page, otp):
         for sel in ['input[autocomplete="one-time-code"]',
                     'input[name*="code" i]', 'input[id*="code" i]',
-                    'input[name="otp"]', 'input[inputmode="numeric"]']:
+                    'input[name="otp"]', 'input[inputmode="numeric"]',
+                    'input[type="tel"][maxlength="6"]',
+                    'input[data-cy*="code" i]']:
             try:
                 loc = page.locator(sel).first
                 if loc.count() > 0 and loc.is_visible():
@@ -1301,13 +1316,49 @@ class RokuPaymentChecker:
         return False
 
     def _wait_login_outcome(self, page, email_client, timeout=150, initial_ignore_ids=None):
+        """
+        v7.7: logs de progreso cada 10s, fail-fast 45s sin señal,
+        screenshots en timeout/fail-fast.
+        """
         start = time.time()
         otp_attempted = False
         otp_completed_at = None
         ignored_ids = set(initial_ignore_ids or [])
         otp_retry_count = 0
         MAX_OTP_RETRIES = 2
+        last_log = 0
+        NO_SIGNAL_FAIL_AT = 45
+
+        logger.info(
+            f"   ⏳ Esperando outcome de login "
+            f"(max {timeout}s, fail-fast en {NO_SIGNAL_FAIL_AT}s sin señal)..."
+        )
+
         while time.time() - start < timeout:
+            elapsed = int(time.time() - start)
+
+            if elapsed - last_log >= 10:
+                try:
+                    url_now = page.url
+                except Exception:
+                    url_now = "<dead>"
+                logger.info(
+                    f"   ⏳ [{elapsed}s] url={url_now[:75]} "
+                    f"otp_attempted={otp_attempted}"
+                )
+                last_log = elapsed
+
+            # fail-fast: 45s sin OTP ni redirect → abortar (submit falló)
+            if (not otp_attempted and elapsed >= NO_SIGNAL_FAIL_AT):
+                logger.error(
+                    f"   ❌ {NO_SIGNAL_FAIL_AT}s sin señal de OTP ni redirect → abortar"
+                )
+                try:
+                    self._debug_shot(page, f"login_failfast_{elapsed}s")
+                except Exception:
+                    pass
+                return False
+
             try:
                 cur = page.url.lower()
                 if 'signin' not in cur and 'login' not in cur and 'otp' not in cur:
@@ -1316,19 +1367,31 @@ class RokuPaymentChecker:
                         return True
             except Exception:
                 pass
+
             if not otp_attempted and self._detect_otp_prompt(page):
                 logger.info("🔐 OTP detectado → esperando email...")
                 otp_attempted = True
                 otp, _ = email_client.wait_for_otp(timeout=OTP_WAIT, ignore_ids=ignored_ids)
                 if not otp:
+                    logger.error("   ❌ OTP no llegó")
+                    try:
+                        self._debug_shot(page, "otp_email_never_arrived")
+                    except Exception:
+                        pass
                     return False
                 if not self._fill_otp(page, otp):
+                    logger.error("   ❌ No se pudo rellenar OTP")
                     return False
                 otp_completed_at = time.time()
                 continue
+
             if otp_completed_at and self._detect_otp_error(page):
                 if otp_retry_count >= MAX_OTP_RETRIES:
+                    logger.error("   ❌ Máximo retries OTP")
                     return False
+                logger.warning(
+                    f"   🔄 OTP incorrecto, retry {otp_retry_count+1}/{MAX_OTP_RETRIES}"
+                )
                 ignored_ids.update(email_client.mark_all_seen())
                 self._click_resend_code(page)
                 otp, _ = email_client.wait_for_otp(timeout=OTP_WAIT, ignore_ids=ignored_ids)
@@ -1339,10 +1402,26 @@ class RokuPaymentChecker:
                 otp_completed_at = time.time()
                 otp_retry_count += 1
                 continue
+
             if otp_completed_at and (time.time() - otp_completed_at > POST_OTP_REDIRECT_WAIT):
+                logger.error(f"   ❌ Roku NO redirigió tras {POST_OTP_REDIRECT_WAIT}s")
+                try:
+                    self._debug_shot(page, "post_otp_no_redirect")
+                except Exception:
+                    pass
                 return False
+
             time.sleep(0.5)
-        logger.error(f"   ❌ Timeout login. URL: {page.url}")
+
+        try:
+            final_url = page.url
+        except Exception:
+            final_url = "<dead>"
+        logger.error(f"   ❌ Timeout login ({timeout}s). URL: {final_url}")
+        try:
+            self._debug_shot(page, "login_timeout_final")
+        except Exception:
+            pass
         return False
 
     def _check_keep_logged_in(self, page):
@@ -1371,6 +1450,10 @@ class RokuPaymentChecker:
         return False
 
     def login_existing_account(self, page, email, password, email_id, mailtm_password=None):
+        """
+        v7.7: submit con 3 estrategias, screenshot post-submit inmediato,
+        detección de bloqueos (unusual activity, captcha, etc.)
+        """
         email_client = MailTMEmail(
             email_id=email_id, email_addr=email, password=mailtm_password,
         )
@@ -1455,25 +1538,99 @@ class RokuPaymentChecker:
         initial_ignored = mark_result['ids']
         logger.info(f"📧 {len(initial_ignored)} mensajes ignorados")
 
+        # ─── SUBMIT (3 estrategias) ─────────────────────────────
         submitted = False
-        for txt in ['Sign In', 'Iniciar sesión', 'Iniciar Sesión', 'Log In', 'Login',
-                    'Continuar', 'Submit']:
+        clicked_btn_text = None
+
+        for txt in ['Sign In', 'Iniciar sesión', 'Iniciar Sesión',
+                    'Log In', 'Login', 'Continuar', 'Continue', 'Submit']:
             try:
                 btn = page.get_by_role("button", name=re.compile(txt, re.IGNORECASE))
                 if btn.count() > 0 and btn.first.is_visible():
                     btn.first.click()
                     submitted = True
+                    clicked_btn_text = f"role:{txt}"
+                    logger.info(f"   ✅ Submit → botón '{txt}'")
                     break
             except Exception:
                 continue
+
+        if not submitted:
+            for sel in ['input[type="submit"]', 'button[type="submit"]',
+                        'button[data-cy*="submit" i]', 'button[data-cy*="signin" i]']:
+                try:
+                    btn = page.locator(sel).first
+                    if btn.count() > 0 and btn.is_visible():
+                        btn.click()
+                        submitted = True
+                        clicked_btn_text = f"css:{sel}"
+                        logger.info(f"   ✅ Submit → {sel}")
+                        break
+                except Exception:
+                    continue
+
         if not submitted:
             try:
                 page.keyboard.press("Enter")
                 submitted = True
+                clicked_btn_text = "Enter-key"
+                logger.info("   ✅ Submit → Enter en password")
             except Exception:
                 pass
+
         if not submitted:
-            self._debug_shot(page, "login_submit_failed")
+            self._debug_shot(page, "login_submit_FAILED_never_clicked")
+            logger.error("   ❌ NINGUNA estrategia de submit funcionó")
+            return False
+
+        # 🔑 Screenshot INMEDIATO post-submit
+        self._human_delay(0.5, 1.0)
+        self._debug_shot(page, f"post_submit_immediate_{clicked_btn_text[:20].replace(':', '_')}")
+        logger.info(f"   📸 Screenshot post-submit guardado")
+
+        # 🔑 Confirmar que el submit disparó ALGO (URL change, OTP, bloqueo)
+        post_submit_deadline = time.time() + 10
+        submit_signal = None
+        url_at_submit = page.url
+        logger.info(f"   ⏳ Confirmando submit (max 10s)... url_antes={url_at_submit[:70]}")
+
+        while time.time() < post_submit_deadline:
+            try:
+                if page.url != url_at_submit:
+                    submit_signal = f"URL → {page.url[:80]}"
+                    logger.info(f"   ✅ Submit OK: {submit_signal}")
+                    break
+                if self._detect_otp_prompt(page):
+                    submit_signal = "OTP prompt visible"
+                    logger.info(f"   ✅ Submit OK: {submit_signal}")
+                    break
+                for pat in [
+                    r'unusual activity', r'actividad inusual',
+                    r'try again later', r'intenta (?:de nuevo|m[áa]s tarde)',
+                    r'suspicious', r'sospechos',
+                    r'too many (?:attempts|requests)', r'demasiados intentos',
+                    r'verif(?:y|icaci[oó]n) (?:required|needed)',
+                    r'tu sesi[oó]n ha expirado', r'session (?:has )?expired',
+                    r'captcha', r'robot', r'blocked', r'bloquead[oa]',
+                ]:
+                    if self._visible_text(page, pat):
+                        submit_signal = f"block_message:{pat}"
+                        logger.warning(f"   🚨 Bloqueo detectado: '{pat}'")
+                        break
+                if submit_signal:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+
+        if not submit_signal:
+            logger.warning("   ⚠️ Submit no confirmado en 10s — seguimos esperando outcome")
+            try:
+                self._debug_shot(page, "post_submit_no_signal_10s")
+            except Exception:
+                pass
+        elif submit_signal.startswith("block_message:"):
+            logger.error(f"   ❌ Roku bloqueó el submit: {submit_signal}")
             return False
 
         return self._wait_login_outcome(
@@ -1481,7 +1638,7 @@ class RokuPaymentChecker:
             initial_ignore_ids=initial_ignored,
         )
 
-    # ── PAYMENT FLOW v7.6 ────────────────────────────────────
+    # ── PAYMENT FLOW v7.7 ────────────────────────────────────
     def _process_payment(self, page, cards, account_info=None):
         PP = self.PAYMENT_PAUSE
         logger.info(f"💰 Iniciando pago ({len(cards)} tarjeta(s))...")
@@ -1571,8 +1728,7 @@ class RokuPaymentChecker:
                         except Exception as e:
                             logger.warning(f"   ⚠️ Reload falló: {e}")
 
-                        # 🔑 v7.6: si reload falla, la página está MUERTA
-                        #          → no volver a tocarla, cerrar sesión YA
+                        # v7.6: si reload falla, página muerta → abortar
                         if not reload_ok:
                             logger.error("   ❌ Reload timeout → página muerta, abortando sesión")
                             final_reason = 'reload_timeout_page_dead'
@@ -1647,7 +1803,7 @@ class RokuPaymentChecker:
 @app.route('/')
 def index():
     return jsonify({
-        "status": "online", "version": "7.6", "mode": "checker-only",
+        "status": "online", "version": "7.7", "mode": "checker-only",
         "headless": HEADLESS,
         "session_active": _worker_state['page'] is not None,
         "session_account": _worker_state['account_email'],
@@ -1663,7 +1819,7 @@ def index():
 @app.route('/api/health', methods=['GET'])
 def health_check():
     return jsonify({
-        'status': 'online', 'version': '7.6', 'headless': HEADLESS,
+        'status': 'online', 'version': '7.7', 'headless': HEADLESS,
         'session_active': _worker_state['page'] is not None,
         'session_account': _worker_state['account_email'],
         'account_stats': account_store.stats(),
@@ -1688,7 +1844,7 @@ def proxy_test_endpoint():
         return jsonify({
             'enabled': True,
             'server': proxy['server'],
-            'username_masked': proxy['username'][:35] + '...',
+            'username_masked': proxy['username'][:60] + '...',
             'ip_response': r.json(),
         })
     except Exception as e:
@@ -1719,16 +1875,12 @@ def end_session_endpoint():
 
 @app.route('/api/cancel-current', methods=['POST'])
 def cancel_current_endpoint():
-    """
-    v7.6: cancelación forzada desde el front.
-    Cierra sesión activa (o intenta) y libera el worker.
-    """
+    """v7.6: cancelación forzada desde el front."""
     logger.warning("🚫 cancel-current solicitado por el front")
     try:
         _submit_to_worker(_w_end_session, timeout=45)
     except Exception as e:
         logger.warning(f"cancel-current end-session: {e}")
-        # Si el worker no responde, forzar pkill de chromium
         _kill_orphan_chromium(reason="cancel_current")
     return jsonify({
         'success': True,
@@ -1870,18 +2022,15 @@ def check_card():
             'success': False, 'status': 'BUSY',
             'message': 'Ya hay verificación en progreso.',
         })
-        resp.headers['Retry-After'] = '60'  # 🔑 v7.6 (era 10)
+        resp.headers['Retry-After'] = '60'
         return resp, 429
 
     try:
         try:
-            # 🔑 v7.6: timeout 180s (era 900) → falla rápido si worker colgado
             wr = _submit_to_worker(_w_process_payment, cards_to_process, timeout=180)
         except TimeoutError as e:
             logger.error(f"❌ Worker timeout en check-card: {e}")
-            # Forzar cierre del chromium huérfano para desbloquear el worker
             _kill_orphan_chromium(reason="check_card_timeout")
-            # Resetear estado por si el worker quedó en un estado inconsistente
             try:
                 _worker_state.update({
                     'checker': None, 'playwright': None, 'browser': None,
@@ -1981,11 +2130,15 @@ def check_card():
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 8080))
     logger.info("=" * 70)
-    logger.info("🔍 v7.6 — WORKER + PROXY + FIX HANG (reload timeout, worker timeout 180s)")
+    logger.info("🔍 v7.7 — WORKER + PROXY + FIX SUBMIT (screenshot post-submit, fail-fast 45s)")
     logger.info(f"   HEADLESS: {HEADLESS}")
     logger.info(f"   DEBUG_SCREENSHOTS: {ENABLE_DEBUG_SCREENSHOTS} → {DEBUG_SCREENSHOTS_DIR}")
     logger.info(f"   MAX_CONSECUTIVE_TEMP_ERRORS: {MAX_CONSECUTIVE_TEMP_ERRORS}")
-    logger.info(f"   PROXY: {'✅ ' + PROXY_HOST + ':' + PROXY_PORT if PROXY_ENABLED else '❌'}")
+    logger.info(f"   OTP_WAIT: {OTP_WAIT}s | POST_OTP_REDIRECT_WAIT: {POST_OTP_REDIRECT_WAIT}s")
+    logger.info(
+        f"   PROXY: {'✅ ' + PROXY_HOST + ':' + PROXY_PORT if PROXY_ENABLED else '❌'}"
+        f"{' (sticky ' + str(PROXY_SESSION_LIFE_MIN) + 'min)' if PROXY_SESSION_LIFE_MIN > 0 else ''}"
+    )
     logger.info("=" * 70)
 
     try:
@@ -1998,5 +2151,5 @@ if __name__ == '__main__':
     _force_all_ready_on_boot()
     _ensure_worker()
     logger.info(f"📊 Stats: {account_store.stats()}")
-    logger.info(f"🚀 v7.6 puerto {port}")
+    logger.info(f"🚀 v7.7 puerto {port}")
     app.run(host='0.0.0.0', port=port, threaded=True)
