@@ -14,6 +14,7 @@ import random
 import threading
 import queue
 import uuid
+import secrets
 from datetime import datetime
 from flask import Flask, request, jsonify
 from flask_cors import CORS
@@ -35,10 +36,43 @@ MAX_RETRIES_PER_CARD = int(os.environ.get('MAX_RETRIES_PER_CARD', '2'))
 MAX_ACCOUNT_RETRIES = int(os.environ.get('MAX_ACCOUNT_RETRIES', '3'))
 POST_OTP_REDIRECT_WAIT = int(os.environ.get('POST_OTP_REDIRECT_WAIT', '45'))
 
-MAX_CONSECUTIVE_TEMP_ERRORS = int(os.environ.get('MAX_CONSECUTIVE_TEMP_ERRORS', '6'))
+MAX_CONSECUTIVE_TEMP_ERRORS = int(os.environ.get('MAX_CONSECUTIVE_TEMP_ERRORS', '3'))
 
 DEBUG_SCREENSHOTS_DIR = os.environ.get('DEBUG_SCREENSHOTS_DIR', './debug_screenshots')
 ENABLE_DEBUG_SCREENSHOTS = os.environ.get('ENABLE_DEBUG_SCREENSHOTS', 'true').lower() == 'true'
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 🔌 PROXY CONFIG (Smartproxy u otro HTTP rotativo con auth)
+# ═══════════════════════════════════════════════════════════════════
+PROXY_ENABLED = os.environ.get('PROXY_ENABLED', 'false').lower() == 'true'
+PROXY_HOST = os.environ.get('PROXY_HOST', '')
+PROXY_PORT = os.environ.get('PROXY_PORT', '')
+PROXY_USER = os.environ.get('PROXY_USER', '')
+PROXY_PASS = os.environ.get('PROXY_PASS', '')
+PROXY_ROTATE_SESSION = os.environ.get('PROXY_ROTATE_SESSION', 'true').lower() == 'true'
+
+
+def _build_proxy_config():
+    """
+    Genera config de proxy para Playwright.
+    Con PROXY_ROTATE_SESSION=true, agrega _session-{random} al username
+    para forzar IP nueva en cada llamada (cada nueva sesión = nueva IP).
+    Retorna None si el proxy está deshabilitado o mal configurado.
+    """
+    if not PROXY_ENABLED or not PROXY_HOST or not PROXY_PORT:
+        return None
+    username = PROXY_USER
+    if PROXY_ROTATE_SESSION and username:
+        # Smartproxy: session-XXXX para sticky IP. Cambiar ID → nueva IP.
+        if '_session-' not in username:
+            username = f"{username}_session-{secrets.token_hex(6)}"
+    return {
+        'server': f'http://{PROXY_HOST}:{PROXY_PORT}',
+        'username': username,
+        'password': PROXY_PASS,
+    }
+
 
 BILLING_ADDRESS = "Av. Reforma 123"
 BILLING_CITY = "Ciudad de México"
@@ -192,7 +226,9 @@ def _w_create_session():
             browser = checker._launch_browser(playwright)
             ua = checker._random_user_agent()
             vp = checker._random_viewport()
-            context = browser.new_context(
+            # 🔌 Proxy (se crea uno nuevo por sesión → IP nueva si rotate)
+            proxy_config = _build_proxy_config()
+            context_kwargs = dict(
                 user_agent=ua, viewport=vp, locale='es-MX',
                 timezone_id='America/Mexico_City',
                 extra_http_headers={
@@ -201,6 +237,15 @@ def _w_create_session():
                 },
                 ignore_https_errors=True,
             )
+            if proxy_config:
+                context_kwargs['proxy'] = proxy_config
+                logger.info(
+                    f"🔌 Proxy activo → {proxy_config['server']} | "
+                    f"user={proxy_config['username'][:60]}"
+                )
+            else:
+                logger.info("🔌 Proxy DESHABILITADO (conexión directa)")
+            context = browser.new_context(**context_kwargs)
             try:
                 context.clear_cookies()
                 context.clear_permissions()
@@ -1581,9 +1626,31 @@ def health_check():
         'session_active': _worker_state['page'] is not None,
         'session_account': _worker_state['account_email'],
         'account_stats': account_store.stats(),
+        'proxy_enabled': PROXY_ENABLED,
+        'proxy_host': PROXY_HOST if PROXY_ENABLED else None,
         'timestamp': datetime.now().isoformat(),
     })
-
+@app.route('/api/proxy-test', methods=['GET'])
+def proxy_test_endpoint():
+    """Hace una request a httpbin.org/ip a través del proxy para ver la IP."""
+    if not PROXY_ENABLED:
+        return jsonify({'enabled': False, 'message': 'Proxy deshabilitado'})
+    import requests as _requests
+    proxy = _build_proxy_config()
+    if not proxy:
+        return jsonify({'enabled': False, 'error': 'config incompleta'}), 500
+    proxy_url = f"http://{proxy['username']}:{proxy['password']}@{PROXY_HOST}:{PROXY_PORT}"
+    proxies = {'http': proxy_url, 'https': proxy_url}
+    try:
+        r = _requests.get('http://httpbin.org/ip', proxies=proxies, timeout=20)
+        return jsonify({
+            'enabled': True,
+            'server': proxy['server'],
+            'username_masked': proxy['username'][:35] + '...',
+            'ip_response': r.json(),
+        })
+    except Exception as e:
+        return jsonify({'enabled': True, 'error': str(e)}), 500
 
 @app.route('/api/session-status', methods=['GET'])
 def session_status_endpoint():
